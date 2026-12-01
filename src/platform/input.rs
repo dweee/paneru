@@ -991,6 +991,9 @@ fn physical_swipe_distance_cm(deltas: impl IntoIterator<Item = (f64, f64)>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Upstream's overview test uses these; the fork's wheel-scroll patch dropped
+    // them from the module's imports.
+    use crate::commands::{Direction, Operation};
 
     fn three_fingers(x: f64) -> Vec<Touch<usize>> {
         (0..3)

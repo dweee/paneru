@@ -1,0 +1,42 @@
+name: Rust checks
+
+# The upstream sync runs `.fork-ci.json`'s clippy and cargo tests on every
+# candidate, but the Nix package builds with doCheck = false, so pull requests
+# never compiled the tests. #49 merged a test that no longer compiled and every
+# sync since 2026-11-26 failed on it. Run the same two commands on PRs.
+
+on:
+  pull_request:
+  push:
+    branches: [flakey]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        persist-credentials: false
+        submodules: recursive
+    - uses: DeterminateSystems/determinate-nix-action@92957199488000b908fdad19f63711000965d8f3
+      with:
+        source-tag: v3.24.1
+        summarize: false
+        kvm: false
+        extra-conf: |
+          experimental-features = nix-command flakes
+          accept-flake-config = false
+          substituters = https://cache.nixos.org/
+    - name: Clippy (all targets, warnings denied)
+      run: nix develop --no-write-lock-file --command cargo clippy --all-targets -- -D warnings
+    - name: Tests
+      run: nix develop --no-write-lock-file --command cargo test --locked --all-targets

@@ -2,10 +2,10 @@
   description = "A sliding, tiling window manager for MacOS";
 
   inputs = {
-    flake-parts.url = "github:hercules-ci/flake-parts/ea2630b7470978622c7689a1ff75d2b389175399";
+    flake-parts.url = "github:hercules-ci/flake-parts/63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc";
     import-tree.url = "github:vic/import-tree/eb1b52eaecc57f7c136d07ae8a93e724dfecac46";
     nixpkgs.url = "github:nixos/nixpkgs/e713fda5ec9fad59317d86214b1ee646a11896ea";
-    crane.url = "github:ipetkov/crane/95e62def851e9d650f0eab63cb4f59a3306e20bd";
+    crane.url = "github:ipetkov/crane/5b11710bb76ad7a97764dc630775a89d34d8c019";
     nix-darwin = {
       url = "github:nix-darwin/nix-darwin/1722c669c27ac41528d73e4933f4bbede026f34b";
       inputs.nixpkgs.follows = "nixpkgs";

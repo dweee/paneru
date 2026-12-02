@@ -23,6 +23,7 @@ use super::{
     RetryFrontSwitch, SpawnWindowTrigger, Timeout, VerifyWindowPosition,
 };
 
+use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::layout::{Column, LayoutStrip, StackItem};
@@ -35,7 +36,7 @@ use crate::ecs::{
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
-    Application, Display, Origin, Process, Size, Window, WindowManager, WindowOS,
+    Application, Display, Origin, Process, ProcessApi, Size, Window, WindowManager, WindowOS,
     bruteforce_windows,
 };
 use crate::overlay::{FlashMessageManager, OverlayManager, TabIndicatorGroup, TabIndicatorManager};
@@ -427,6 +428,19 @@ pub(crate) fn finish_setup(
     commands.trigger(RestoreWindowState);
 }
 
+fn check_force_manage(config: &Config, process: &mut dyn ProcessApi) -> bool {
+    if config.should_force_manage_process(process) {
+        debug!(
+            "Forcing management of launched process '{}' despite unobservable policy.",
+            process.name()
+        );
+        process.force_manage(true);
+        true
+    } else {
+        false
+    }
+}
+
 /// Handles the event when a new application is launched. It creates a `Process` and `Application` object,
 /// observes the application for events, and adds its windows to the manager.
 /// This system processes `BProcess` entities marked with `FreshMarker`.
@@ -454,16 +468,16 @@ pub(super) fn add_launched_process(
             continue;
         }
 
-        if config.should_force_manage_process(process) {
-            debug!(
-                "Forcing management of launched process '{}' despite unobservable policy.",
-                process.name()
-            );
-            process.force_manage(true);
-        }
-
+        let forced = check_force_manage(&config, process);
         if !process.ready() {
-            continue;
+            // `ready()` may have just resolved `NSRunningApplication` for a
+            // process that lacked one at launch, making its bundle ID available
+            // for `manage = true` rules. Re-check once and retry readiness so
+            // force-managed accessory apps are adopted immediately without
+            // leaving an activationPolicy KVO observer behind.
+            if forced || !check_force_manage(&config, process) || !process.ready() {
+                continue;
+            }
         }
 
         if children {
@@ -896,6 +910,7 @@ pub(crate) fn pump_events(
     incoming_events: Option<NonSend<Receiver<Event>>>,
     platform: Option<NonSendMut<Pin<Box<PlatformCallbacks>>>>,
     activity: FrameActivity,
+    active_display: Query<&Display, With<ActiveDisplayMarker>>,
     mut timeout: Local<u32>,
     mut last_tap_check: Local<Option<Instant>>,
 ) {
@@ -904,11 +919,13 @@ pub(crate) fn pump_events(
         return;
     };
 
-    // Deliberately not paced to a frame period: waiting a full period put a
-    // floor under how soon a pump could start, so an event landing right after
-    // one returned had to wait out the rest of it. That latency is worse than
-    // the redundant work skipping the wait costs.
-    platform.pump_cocoa_event_loop(f64::from(*timeout) / 1000.0);
+    // Paced passes wait for the display. Idle passes retain the event-driven
+    // timeout so input or IPC can wake them immediately.
+    let paced_display = activity
+        .has_layout_motion()
+        .then(|| active_display.single().ok().map(Display::id))
+        .flatten();
+    platform.pump_cocoa_event_loop(f64::from(*timeout) / 1000.0, paced_display);
 
     let deadline = Instant::now() + PUMP_BUDGET;
     let mut received_events = Vec::new();
@@ -991,6 +1008,7 @@ pub(crate) fn pump_events(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn window_resized_update_frame(
     mut messages: MessageReader<Event>,
+    drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizableWindows,
     mut workspaces: Query<(&LayoutStrip, &mut Position)>,
 ) {
@@ -1012,7 +1030,7 @@ pub(super) fn window_resized_update_frame(
         // and `animate_resize_entities` is still stepping toward it, so reading
         // the echo in here would fight the animation producing that difference.
         // Only a resize we did not initiate is new information.
-        if resizing {
+        if resizing || drag.holds(entity) {
             continue;
         }
         let active_strip = workspaces
@@ -1139,6 +1157,7 @@ pub(crate) fn gather_initial_processes(
     existing_config: Option<Res<Config>>,
     mut displays: Query<&mut Display>,
     mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
 ) {
     let Some(receiver) = receiver else {
         // Probably running in a mock environment, ignore.
@@ -1146,31 +1165,72 @@ pub(crate) fn gather_initial_processes(
     };
     let mut initial_processes: Vec<BProcess> = Vec::new();
     let mut toml_config = None;
+    let mut exiting = false;
     loop {
-        match receiver.recv().expect("error reading initial processes") {
-            Event::ProcessesLoaded | Event::Exit => break,
-            Event::ApplicationLaunched { psn, observer } => {
-                let process: BProcess = Process::new(&psn, observer.clone()).into();
-                if process.pid() != 0 {
-                    initial_processes.push(process);
-                } else {
-                    debug!("Skipping process with PID 0 (likely kernel_task).");
+        match receiver.recv() {
+            Ok(Event::ProcessesLoaded) => break,
+            Ok(
+                Event::Exit
+                | Event::Command {
+                    command: Command::Quit,
+                },
+            ) => {
+                exiting = true;
+            }
+            Err(_) => {
+                exiting = true;
+                break;
+            }
+            Ok(Event::ApplicationLaunched { psn, observer }) => {
+                if !exiting {
+                    let process: BProcess = Process::new(&psn, observer.clone()).into();
+                    if process.pid() != 0 {
+                        initial_processes.push(process);
+                    } else {
+                        debug!("Skipping process with PID 0 (likely kernel_task).");
+                    }
                 }
             }
-            Event::InitialConfig(config) => {
+            Ok(Event::InitialConfig(config)) => {
                 toml_config = Some(config);
             }
-            event => warn!("Stray event during initial process gathering: {event:?}"),
+            Ok(event) => warn!("Stray event during initial process gathering: {event:?}"),
         }
+    }
+
+    // Always ensure `Config` is present even when exiting: Bevy runs the rest
+    // of `Startup` (`initialise_workspaces`) and the first frame before
+    // `autorelease_runner` checks `app.should_exit()`.
+    //
+    // The input event tap holds its own clone of the `Config` handle from
+    // `InitialConfig` and reads swipe/scroll settings off it per event. A Lua
+    // `paneru.setup{...}` builds a fresh handle, so its settings must be
+    // published into the tap's existing handle rather than replacing it, or
+    // gestures would keep reading stale settings.
+    match (existing_config.as_deref(), toml_config.clone()) {
+        #[cfg(feature = "lua")]
+        (Some(lua_config), Some(shared)) => {
+            shared.replace_inner_from(lua_config);
+            commands.insert_resource(shared);
+        }
+        (None, Some(config)) => commands.insert_resource(config),
+        (None, None) if exiting => {
+            if let Ok(defaults) = Config::defaults() {
+                commands.insert_resource(defaults);
+            }
+        }
+        _ => {}
+    }
+
+    if exiting {
+        exit.write(AppExit::Success);
+        return;
     }
 
     // A Lua `paneru.setup{...}` config is inserted at build time and wins; the
     // TOML config drained from the channel is only the fallback. Use whichever
     // is authoritative for the force-manage and menubar decisions below.
-    let effective = existing_config
-        .as_deref()
-        .cloned()
-        .or_else(|| toml_config.clone());
+    let effective = existing_config.as_deref().cloned().or(toml_config);
 
     if let Some(config) = &effective {
         let height = config.menubar_height();
@@ -1184,21 +1244,6 @@ pub(crate) fn gather_initial_processes(
             .as_ref()
             .is_some_and(|c| c.should_force_manage_process(&**process));
         spawn_initial_process(process, forced, &mut commands);
-    }
-
-    // The input event tap holds its own clone of the `Config` handle from
-    // `InitialConfig` and reads swipe/scroll settings off it per event. A Lua
-    // `paneru.setup{...}` builds a fresh handle, so its settings must be
-    // published into the tap's existing handle rather than replacing it, or
-    // gestures would keep reading stale settings.
-    match (existing_config.as_deref(), toml_config) {
-        #[cfg(feature = "lua")]
-        (Some(lua_config), Some(shared)) => {
-            shared.replace_inner_from(lua_config);
-            commands.insert_resource(shared);
-        }
-        (None, Some(config)) => commands.insert_resource(config),
-        _ => {}
     }
 }
 
@@ -1215,6 +1260,7 @@ pub(super) fn update_overlays(
     windows: Windows,
     applications: Query<&Application>,
     overlay_mgr: Option<NonSendMut<OverlayManager>>,
+    drag: Option<Res<crate::ecs::drag::WindowDrag>>,
     mission_control_active: Res<MissionControlActive>,
     config: Res<Config>,
     theme: Option<Res<SystemTheme>>,
@@ -1231,13 +1277,17 @@ pub(super) fn update_overlays(
     let dim_opacity = config.dim_inactive_opacity();
     let border_enabled = config.border_active_window();
 
-    // Hide overlays during swipe, mission control, native fullscreen spaces,
-    // or briefly after a space change (macOS space-switch animation).
+    // Hide overlays during swipe, title-bar drag, mission control, native
+    // fullscreen spaces, or briefly after a space change (macOS space-switch animation).
     let Some((swiping, active_strip)) = active_workspace.iter().next() else {
         return;
     };
 
-    if swiping || mission_control_active.0 || active_strip.is_fullscreen() {
+    if swiping
+        || drag.is_some_and(|drag| drag.dragging())
+        || mission_control_active.0
+        || active_strip.is_fullscreen()
+    {
         overlay_mgr.hide_all();
         return;
     }
@@ -1426,14 +1476,17 @@ pub(super) fn update_tab_indicators(
 
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_position(
-    mut moved_windows: Populated<(&mut Window, &Position), Changed<Position>>,
+    drag: Res<crate::ecs::drag::WindowDrag>,
+    mut moved_windows: Populated<(Entity, &mut Window, &Position), Changed<Position>>,
 ) {
     // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have no
     // `CFRunLoop` of their own to drain thread-local autorelease pools.
     moved_windows
         .par_iter_mut()
-        .for_each(|(mut window, position)| {
-            objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+        .for_each(|(entity, mut window, position)| {
+            if !drag.holds(entity) {
+                objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+            }
         });
 }
 
@@ -1469,6 +1522,7 @@ pub(super) fn verify_window_position(
 /// display.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
+    drag: Res<crate::ecs::drag::WindowDrag>,
     active_display: ActiveDisplay,
     strips: Query<(&LayoutStrip, &ChildOf)>,
     displays: Query<&Display>,
@@ -1492,6 +1546,9 @@ pub(super) fn commit_window_size(
     resized_windows
         .par_iter_mut()
         .for_each(|(entity, mut window, size, mut width_ratio)| {
+            if drag.holds(entity) {
+                return;
+            }
             let width = widths.get(&entity).copied().unwrap_or(fallback);
             width_ratio.0 = f64::from(size.0.x) / f64::from(width);
             objc2::rc::autoreleasepool(|_| window.resize(size.0));
@@ -2016,6 +2073,112 @@ pub(crate) fn auto_discover_unmanaged_focused_windows(
                 "Failed to discover manageable window for focused ID {window_id}; caching as unmanageable."
             );
             cache.insert(window_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use std::sync::mpsc::channel;
+
+    use bevy::prelude::*;
+
+    use super::{gather_initial_processes, initialise_workspaces};
+    use crate::commands::Command;
+    use crate::config::Config;
+    use crate::events::Event;
+
+    /// Ctrl-C or SIGTERM while startup gathers processes reaches the startup
+    /// queue ahead of `ProcessesLoaded`. It must still stop the daemon.
+    #[test]
+    fn an_exit_during_startup_stops_the_daemon() {
+        let (sender, receiver) = channel();
+        sender
+            .send(Event::InitialConfig(
+                Config::defaults().expect("defaults should parse"),
+            ))
+            .expect("send initial config");
+        sender.send(Event::Exit).expect("send exit");
+        sender.send(Event::ProcessesLoaded).expect("send loaded");
+
+        let mut app = App::new();
+        app.insert_non_send(receiver);
+        app.add_systems(Startup, gather_initial_processes);
+        app.update();
+
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+    }
+
+    /// Ctrl-C / SIGTERM arriving before `InitialConfig` must keep draining
+    /// until `ProcessesLoaded` so `Config` is still inserted for chained
+    /// `Startup` systems like `initialise_workspaces`.
+    #[test]
+    fn exit_before_initial_config_still_provides_config_for_chained_startup() {
+        let (sender, receiver) = channel();
+        sender.send(Event::Exit).expect("send exit");
+        sender
+            .send(Event::InitialConfig(
+                Config::defaults().expect("defaults should parse"),
+            ))
+            .expect("send initial config");
+        sender.send(Event::ProcessesLoaded).expect("send loaded");
+
+        let mut app = App::new();
+        app.insert_non_send(receiver);
+        app.add_systems(
+            Startup,
+            (gather_initial_processes, initialise_workspaces).chain(),
+        );
+        app.update();
+
+        assert!(app.world().contains_resource::<Config>());
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+    }
+
+    #[test]
+    fn quit_command_and_disconnect_during_startup_stop_cleanly() {
+        // `paneru send-cmd quit` received ahead of `ProcessesLoaded`.
+        {
+            let (sender, receiver) = channel();
+            sender
+                .send(Event::Command {
+                    command: Command::Quit,
+                })
+                .expect("send quit");
+            sender
+                .send(Event::InitialConfig(
+                    Config::defaults().expect("defaults should parse"),
+                ))
+                .expect("send initial config");
+            sender.send(Event::ProcessesLoaded).expect("send loaded");
+
+            let mut app = App::new();
+            app.insert_non_send(receiver);
+            app.add_systems(
+                Startup,
+                (gather_initial_processes, initialise_workspaces).chain(),
+            );
+            app.update();
+
+            assert!(app.world().contains_resource::<Config>());
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
+        }
+
+        // Channel disconnected before `InitialConfig` or `ProcessesLoaded`.
+        {
+            let (sender, receiver) = channel::<Event>();
+            drop(sender);
+
+            let mut app = App::new();
+            app.insert_non_send(receiver);
+            app.add_systems(
+                Startup,
+                (gather_initial_processes, initialise_workspaces).chain(),
+            );
+            app.update();
+
+            assert!(app.world().contains_resource::<Config>());
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
         }
     }
 }

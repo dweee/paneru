@@ -2,9 +2,9 @@ use bevy::app::{App, Plugin, Update};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::{Has, Or, With};
+use bevy::ecs::query::{Has, Or, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
-use bevy::ecs::system::{Commands, Local, Query, Res, Single};
+use bevy::ecs::system::{Commands, Local, Query, Res, ResMut, Single};
 use bevy::math::IRect;
 use bevy::time::Time;
 use std::time::{Duration, Instant};
@@ -17,11 +17,12 @@ use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, MissionControlActive, Position, RepositionMarker,
-    Scrolling, SpawnCommandsExt, UpdateSet,
+    Scrolling, SelectedVirtualMarker, SpawnCommandsExt, UpdateSet,
 };
 use bevy::ecs::schedule::common_conditions::on_message;
 
-use crate::events::{Event, InputEvent};
+use crate::ecs::drag::{self, WindowDrag};
+use crate::events::{Event, InputEvent, MouseButton};
 use crate::manager::{Display, Origin, WindowManager, origin_from};
 use crate::platform::WinID;
 use crate::util::round_px;
@@ -60,6 +61,7 @@ impl Plugin for MouseEventsPlugin {
                 .in_set(UpdateSet::Input)
                 .run_if(on_message::<InputEvent>),
         );
+        drag::register(app);
     }
 }
 
@@ -73,6 +75,26 @@ fn is_in_corner_dead_zone(
 ) -> bool {
     let bounds = display.actual_display_bounds(dock, config);
     point.x >= bounds.max.x - CORNER_DEAD_ZONE_PX && point.y >= bounds.max.y - CORNER_DEAD_ZONE_PX
+}
+
+type HiddenWorkspaces<'w, 's> = Query<
+    'w,
+    's,
+    &'static LayoutStrip,
+    (
+        Without<ActiveWorkspaceMarker>,
+        Without<SelectedVirtualMarker>,
+    ),
+>;
+
+/// Whether `entity` belongs to a hidden (non-selected) virtual workspace.
+/// Focusing it on hover — on the switch frame itself, while its workspace
+/// slides out of view, or via a parked sliver — would yank focus straight back
+/// to the hidden workspace. Visible workspaces on other displays carry
+/// `SelectedVirtualMarker` and floating windows belong to no strip, so neither
+/// is affected.
+fn in_hidden_workspace(entity: Entity, hidden_workspaces: &HiddenWorkspaces) -> bool {
+    hidden_workspaces.iter().any(|strip| strip.contains(entity))
 }
 
 /// Handles mouse moved events.
@@ -102,6 +124,7 @@ fn mouse_moved_trigger(
     pending_focus_layout: Query<(), With<PendingFocusLayout>>,
     moving: Query<Entity, With<RepositionMarker>>,
     active_workspaces: Query<(Entity, &LayoutStrip), With<ActiveWorkspaceMarker>>,
+    hidden_workspaces: HiddenWorkspaces,
 ) {
     const FIND_WINDOW_THROTTLE: Duration = Duration::from_millis(50);
 
@@ -187,6 +210,10 @@ fn mouse_moved_trigger(
             trace!("can not find focused window: {window_id}");
             continue;
         };
+        if in_hidden_workspace(entity, &hidden_workspaces) {
+            trace!("mouse focus suppressed on a window in a hidden workspace");
+            continue;
+        }
 
         let child_window = window_manager
             .get_associated_windows(window_id)
@@ -284,18 +311,32 @@ fn mouse_down_trigger(
     window_manager: Res<WindowManager>,
     stale_markers: StaleClickMarkers,
     mut ctx: WindowCtx,
+    mut drag: ResMut<WindowDrag>,
 ) {
     for InputEvent(event) in messages.read() {
-        let Event::MouseDown { point, .. } = event else {
+        drag.track(event);
+        let Event::MouseDown { point, button, .. } = event else {
             continue;
         };
+        if drag.dragging() {
+            continue;
+        }
         trace!("{point:?}");
 
-        let Some((_, entity)) = window_manager
+        let found = window_manager
             .find_window_at_point(point)
             .ok()
-            .and_then(|window_id| ctx.windows.find(window_id))
-        else {
+            .and_then(|window_id| ctx.windows.find(window_id));
+        if *button == MouseButton::Left {
+            let press = found.and_then(|(window, entity)| {
+                workspaces
+                    .iter()
+                    .find(|(_, strip, ..)| !strip.is_fullscreen() && strip.contains(entity))
+                    .map(|(strip, ..)| (entity, strip, window.frame()))
+            });
+            drag.press(press);
+        }
+        let Some((_, entity)) = found else {
             continue;
         };
 
@@ -348,15 +389,21 @@ fn mouse_down_trigger(
 fn mouse_up_trigger(
     mut messages: MessageReader<InputEvent>,
     mouse_held: Query<(Entity, &MouseHeldMarker)>,
+    drag: Res<WindowDrag>,
     mut commands: Commands,
 ) {
     for InputEvent(event) in messages.read() {
-        if !matches!(event, Event::MouseUp { .. }) {
+        let Event::MouseUp { button, .. } = event else {
+            continue;
+        };
+        if drag.dragging() && *button != MouseButton::Left {
             continue;
         }
 
         for (held_entity, marker) in &mouse_held {
-            commands.reshuffle_around(marker.0);
+            if !drag.dragging() {
+                commands.reshuffle_around(marker.0);
+            }
             if let Ok(mut entity_commands) = commands.get_entity(held_entity) {
                 entity_commands.try_despawn();
             }

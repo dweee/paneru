@@ -7,7 +7,7 @@
     nixpkgs.url = "github:nixos/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
     crane.url = "github:ipetkov/crane/5b11710bb76ad7a97764dc630775a89d34d8c019";
     nix-darwin = {
-      url = "github:nix-darwin/nix-darwin/63721512e2c96f940a270931d83ed79cc5e57497";
+      url = "github:nix-darwin/nix-darwin/47d60cdb05938286ffaa99a5a8bdb88fff23b983";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };

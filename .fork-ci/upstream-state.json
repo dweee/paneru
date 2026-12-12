@@ -1,9 +1,9 @@
 {
-  "branch": "fc294b1552ddc895b015b29f45795265627e25b2",
+  "branch": "6e9ccda9e623e5bb775fcaae24aa6f4741a3962b",
   "release": {
-    "id": 439694345,
-    "sha": "24edaa97c52b785d8d1ce88d1359a088c5a865c2",
-    "tag": "v0.5.3"
+    "id": 474934190,
+    "sha": "6e9ccda9e623e5bb775fcaae24aa6f4741a3962b",
+    "tag": "v0.6.1"
   },
   "track": "both",
   "upstream": "karinushka/paneru",

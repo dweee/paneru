@@ -165,8 +165,9 @@ type TabIndicatorWindowMoved<'w, 's> = Query<
 /// * `app` - The Bevy application to register the systems with.
 #[allow(clippy::too_many_lines)]
 pub fn register_systems(app: &mut bevy::app::App) {
-    const CLOSED_WINDOW_CHECK_FREQ: Duration = Duration::from_millis(1000);
-    const LOW_POWER_MODE_CHECK: Duration = Duration::from_secs(60);
+    const CLOSED_WINDOW_CHECK_FREQ: Duration = Duration::from_secs(1);
+    const UNORDERED_WINDOW_SWEEP_FREQ: Duration = Duration::from_secs(5);
+    const LOW_POWER_MODE_CHECK: Duration = Duration::from_mins(1);
     const APP_OBSERVABILITY_CHECK_FREQ: Duration = Duration::from_millis(200);
 
     let not_swiping = |scrolling: Query<&Scrolling, With<ActiveWorkspaceMarker>>| {
@@ -309,12 +310,17 @@ pub fn register_systems(app: &mut bevy::app::App) {
             )
                 .chain()
                 .run_if(not_swiping),
-            workspace::cleanup_unordered_windows
+            workspace::verify_pending_destroys
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
+            workspace::cleanup_unordered_windows
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(on_timer(UNORDERED_WINDOW_SWEEP_FREQ)),
             systems::regroup_stray_native_tabs
                 .run_if(native_tabs_enabled)
                 .run_if(not(resource_exists::<Initializing>))
+                .run_if(not(resource_exists::<restore::SessionRestore>))
+                .run_if(|reconcile: Res<display::DisplayReconcileState>| reconcile.is_idle())
                 .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
             systems::auto_discover_unmanaged_focused_windows,
             systems::retry_front_switch,
@@ -399,6 +405,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                     .or_eager(crate::menubar::menu_viewport_dirty)
                     .or_eager(resource_changed::<Config>)
                     .or_eager(resource_changed::<desktop::DesktopCensus>)
+                    .or_eager(resource_changed::<desktop::DesktopBridgeState>)
                     .or_eager(resource_changed::<crate::menubar::MenuBarVisibility>),
             ),
             systems::update_tab_indicators.run_if(tab_indicators_dirty),
@@ -413,6 +420,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
 
 /// Registers all the event triggers for the window manager.
 pub fn register_triggers(app: &mut bevy::app::App) {
+    app.init_resource::<triggers::ConfirmedAppFocus>();
     app.add_systems(
         Update,
         (
@@ -551,6 +559,9 @@ pub struct Scrolling {
     pub is_user_swiping: bool,
     /// Last time a physical swipe event was received.
     pub last_event: Duration,
+    /// Raw trackpad swipes can pull the strip past a bound and spring back.
+    pub(super) rubber_band: bool,
+    pub(super) ends: Option<(f64, f64)>,
 }
 
 #[derive(Component, Clone, Debug, Default, Deref, DerefMut)]
@@ -606,16 +617,62 @@ pub enum Unmanaged {
 #[derive(Component, Debug)]
 pub struct FloatsWhenRestored;
 
+/// Attached to a window whose `Event::WindowDestroyed` was deferred while the
+/// screen was locked or displays were unsettled. Once unlocked and settled,
+/// `cleanup_unordered_windows` verifies liveness with a bounded attempt budget
+/// so floating, minimized/hidden, and native-tabbed windows that genuinely
+/// closed during the transition are still reaped without continuous AX polling.
+#[derive(Component, Debug)]
+pub struct PendingDestroyCheck {
+    remaining_checks: u8,
+}
+
+impl PendingDestroyCheck {
+    const MAX_CHECKS: u8 = 3;
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            remaining_checks: Self::MAX_CHECKS,
+        }
+    }
+
+    /// Consumes one post-settle liveness check and returns `true` when the
+    /// budget is exhausted and the marker should be removed.
+    pub fn consume_attempt(&mut self) -> bool {
+        self.remaining_checks = self.remaining_checks.saturating_sub(1);
+        self.remaining_checks == 0
+    }
+}
+
 /// The window a window was opened from, as the column to its right. Closing
 /// it before focus moves to another column hands focus back there.
 #[derive(Clone, Component, Copy, Debug)]
 pub struct OpenedFrom(pub Entity);
 
+/// The strip slot a window left when it stopped being managed, so managing it
+/// again returns it there.
 #[derive(Clone, Component, Copy, Debug)]
 pub struct PreviousManagedStrip {
     pub workspace_id: WorkspaceId,
     pub virtual_index: u32,
     pub index: usize,
+    pub rejoin: Rejoin,
+}
+
+impl PreviousManagedStrip {
+    pub fn came_from(&self, strip: &LayoutStrip) -> bool {
+        strip.id() == self.workspace_id && strip.virtual_index == self.virtual_index
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejoin {
+    /// A restored minimized window returns to its row, even off screen.
+    AnyRow,
+    /// A floating window is tiled where the user is looking, so it returns to
+    /// its slot only while its row is on screen.
+    VisibleRow,
 }
 
 /// Wrapper component for a `ProcessApi` trait object, enabling dynamic dispatch for process-related operations within Bevy.
@@ -816,6 +873,16 @@ pub trait SpawnCommandsExt {
         display_entity: Entity,
         active: bool,
     ) -> EntityCommands<'_>;
+
+    /// Spawns a layout strip out of sight without selecting it as its space's
+    /// shown row; `parked` records where `show_active_workspace` restores it.
+    fn spawn_parked_strip(
+        &mut self,
+        layout_strip: LayoutStrip,
+        origin: Origin,
+        display_entity: Entity,
+        parked: workspace::PreviousStripPosition,
+    ) -> EntityCommands<'_>;
 }
 
 impl SpawnCommandsExt for Commands<'_, '_> {
@@ -886,6 +953,22 @@ impl SpawnCommandsExt for Commands<'_, '_> {
         }
         spawned
     }
+
+    #[instrument(level = Level::TRACE, skip(self))]
+    fn spawn_parked_strip(
+        &mut self,
+        layout_strip: LayoutStrip,
+        origin: Origin,
+        display_entity: Entity,
+        parked: workspace::PreviousStripPosition,
+    ) -> EntityCommands<'_> {
+        self.spawn((
+            layout_strip,
+            Position(origin),
+            ChildOf(display_entity),
+            parked,
+        ))
+    }
 }
 
 /// Rebuilds the config watcher around `changed`, then re-registers every other
@@ -947,6 +1030,27 @@ fn autorelease_runner(mut app: BevyApp) -> bevy::app::AppExit {
             return exit;
         }
     }
+}
+
+/// Strips unused Bevy schedules (`RunFixedMainLoop`, `SpawnScene`) from
+/// `MainScheduleOrder` and restores per-frame `MessageRegistry` flushing.
+///
+/// `TimePlugin` registers `signal_message_update_system` in `FixedPostUpdate`
+/// and sets `MessageRegistry::should_update = Waiting`, causing Bevy to run
+/// `FixedMain` -> `FixedPostUpdate` (on its default multi-threaded executor) at
+/// 64 Hz — catching up in bursts after slow frames even though Paneru registers
+/// no `FixedUpdate` systems. Setting `ShouldUpdateMessages::Always` keeps
+/// 2-frame message lifetimes without the empty fixed-timestep loop.
+pub(crate) fn strip_unused_schedules(app: &mut BevyApp) {
+    let run_fixed = bevy::app::RunFixedMainLoop.intern();
+    let spawn_scene = bevy::app::SpawnScene.intern();
+    app.world_mut()
+        .resource_mut::<bevy::app::MainScheduleOrder>()
+        .labels
+        .retain(|label| *label != run_fixed && *label != spawn_scene);
+    app.world_mut()
+        .resource_mut::<bevy::ecs::message::MessageRegistry>()
+        .should_update = bevy::ecs::message::ShouldUpdateMessages::Always;
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1019,14 +1123,15 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
             overview::register_overview,
         ));
 
+    strip_unused_schedules(&mut app);
+
     // Run every schedule inline rather than fanning systems out across the task
     // pool: the task-pool handoff measured ~45% of main-thread time against
     // ~16% actually spent on accessibility calls, dropping to ~10% once
-    // inlined. The expensive systems here all take `&mut Window` and are
-    // already mutually exclusive, so the fan-out bought little; genuine
-    // parallelism (`par_iter_mut`) still goes through `ComputeTaskPool`
-    // directly. `First` is included even though unused because an empty
-    // schedule still costs a task-pool scope per frame.
+    // inlined. The expensive systems here all take `&mut Window` or `NonSend`
+    // AppKit state and are already mutually exclusive, so the fan-out bought
+    // little; genuine parallelism (`par_iter_mut`) still goes through
+    // `ComputeTaskPool` directly.
     for label in [
         First.intern(),
         PreUpdate.intern(),
@@ -1145,14 +1250,15 @@ impl WindowProperties {
         Self { params }
     }
 
-    pub fn floating(&self) -> bool {
+    /// Whether the window floats by rule or because its size cannot be set.
+    pub fn floating(&self, window: &Window) -> bool {
         if matches!(self.desktop(), Some(crate::config::DesktopRuleTarget::All)) {
             return true;
         }
         self.params
             .iter()
             .find_map(|props| props.floating)
-            .unwrap_or(false)
+            .unwrap_or_else(|| !window.is_resizable())
     }
 
     pub fn desktop(&self) -> Option<crate::config::DesktopRuleTarget> {
@@ -1320,6 +1426,8 @@ mod tests {
                     position: 0.0,
                     is_user_swiping: false,
                     last_event: Duration::from_secs(1),
+                    rubber_band: false,
+                    ends: None,
                 });
             }),
             "overlay must rerun to hide when Scrolling starts"

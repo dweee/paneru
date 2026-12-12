@@ -123,9 +123,13 @@ fn drag_input(
     }
 }
 
-/// How long to suppress scroll wheel events after a vertical swipe gesture,
+/// How long to suppress scroll wheel events after a swipe gesture,
 /// covering macOS momentum scroll that continues after finger lift.
 const VERTICAL_GESTURE_SCROLL_SUPPRESS: Duration = Duration::from_millis(1200);
+
+/// Hard upper bound for carrying an already-active momentum coast past
+/// `VERTICAL_GESTURE_SCROLL_SUPPRESS` in case macOS never sends `End`.
+const GESTURE_MOMENTUM_MAX_SUPPRESS: Duration = Duration::from_millis(2500);
 
 /// Fingers of a 4-finger touch land a few tens of milliseconds apart, so a
 /// touch passes through three fingers first. Strip and row swipes from this
@@ -135,6 +139,37 @@ const LANDING_GRACE_SECS: f64 = 0.08;
 
 /// `kCGScrollPhaseBegan`: the first event of a trackpad scroll.
 const SCROLL_PHASE_BEGAN: i64 = 1;
+
+/// `kCGMomentumScrollPhaseEnd`: the final event of a macOS momentum coast.
+const MOMENTUM_PHASE_END: i64 = 3;
+
+/// Whether a `ScrollWheel` event belongs to a recent swipe gesture (or its
+/// continuing momentum tail) and should be dropped.
+fn should_suppress_swipe_scroll(
+    last_swipe_time: Option<Instant>,
+    suppressing_momentum: &mut bool,
+    scroll_phase: i64,
+    momentum: i64,
+    now: Instant,
+) -> bool {
+    let elapsed = last_swipe_time.map(|t| now.saturating_duration_since(t));
+    if elapsed.is_some_and(|e| e < VERTICAL_GESTURE_SCROLL_SUPPRESS) {
+        *suppressing_momentum = momentum != 0 && momentum != MOMENTUM_PHASE_END;
+        return true;
+    }
+    if *suppressing_momentum {
+        let within_tail = elapsed.is_some_and(|e| e < GESTURE_MOMENTUM_MAX_SUPPRESS);
+        if within_tail && scroll_phase == 0 && momentum != 0 {
+            if momentum == MOMENTUM_PHASE_END {
+                *suppressing_momentum = false;
+            }
+            return true;
+        }
+        // A fresh user scroll, non-momentum wheel tick, or tail cap ended it.
+        *suppressing_momentum = false;
+    }
+    false
+}
 
 /// One finger, as a single gesture event saw it. Sampled out of the `NSTouch`
 /// set once per event rather than read repeatedly through Objective-C, since
@@ -323,6 +358,9 @@ pub(super) struct InputHandler {
     /// are suppressed for a short window after this to prevent the OS from
     /// scrolling windows underneath (including momentum scroll after finger lift).
     last_swipe_time: Option<Instant>,
+    /// Whether a macOS momentum coast started inside `VERTICAL_GESTURE_SCROLL_SUPPRESS`
+    /// and should keep being dropped until `MOMENTUM_PHASE_END` or a fresh scroll.
+    suppressing_momentum: bool,
     /// Whether the overview may take the current trackpad scroll stream:
     /// only one that began after the overview's touch was over. Scrolls
     /// from the overview's own fingers lifting, and their momentum, are
@@ -367,6 +405,7 @@ impl InputHandler {
             tap_port: None,
             run_loop_source: None,
             last_swipe_time: None,
+            suppressing_momentum: false,
             overview_scroll_live: false,
             finger_landed_at: None,
             held_swipes: Vec::new(),
@@ -656,12 +695,13 @@ impl InputHandler {
 
     /// Handles scroll wheel events. If configured modifier is held, it transforms the scroll into a swipe event.
     fn handle_scroll_wheel(&mut self, event: &CGEvent) -> bool {
+        let int = |f| CGEvent::integer_value_field(Some(event), f);
+        let scroll_phase = int(CGEventField::ScrollWheelEventScrollPhase);
+        let momentum = int(CGEventField::ScrollWheelEventMomentumPhase);
+
         // The open overview owns every scroll: it pans and scrolls its
         // strips, and nothing should reach the windows behind it.
         if crate::overview::OVERVIEW_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
-            let int = |f| CGEvent::integer_value_field(Some(event), f);
-            let scroll_phase = int(CGEventField::ScrollWheelEventScrollPhase);
-            let momentum = int(CGEventField::ScrollWheelEventMomentumPhase);
             if self.overview_tracking {
                 // The overview's fingers are (partly) still down.
                 self.overview_scroll_live = false;
@@ -677,10 +717,7 @@ impl InputHandler {
             }
             if let Some(events) = &self.events {
                 let field = |f| CGEvent::double_value_field(Some(event), f);
-                let precise = CGEvent::integer_value_field(
-                    Some(event),
-                    CGEventField::ScrollWheelEventIsContinuous,
-                ) != 0;
+                let precise = int(CGEventField::ScrollWheelEventIsContinuous) != 0;
                 // Trackpads report points; wheels report lines.
                 let (dx, dy) = if precise {
                     (
@@ -703,11 +740,14 @@ impl InputHandler {
         }
         // Suppress scroll events shortly after a swipe gesture to prevent
         // the OS from scrolling windows underneath, including momentum scroll events
-        // that arrive after finger lift.
-        if self
-            .last_swipe_time
-            .is_some_and(|t| t.elapsed() < VERTICAL_GESTURE_SCROLL_SUPPRESS)
-        {
+        // that arrive after finger lift (and tails that outlive the fixed window).
+        if should_suppress_swipe_scroll(
+            self.last_swipe_time,
+            &mut self.suppressing_momentum,
+            scroll_phase,
+            momentum,
+            Instant::now(),
+        ) {
             return true;
         }
 
@@ -745,14 +785,17 @@ impl InputHandler {
                 return true;
             }
 
-            // If we have any horizontal delta, or if there's only vertical delta, use it.
-            let delta = if h_delta.abs() > 0.001 {
-                h_delta
-            } else if v_delta.abs() > 0.001 {
-                v_delta
-            } else {
-                0.0
-            };
+            // Normalize macOS scroll deltas into Paneru's horizontal gesture sign
+            // convention (positive = fingers left / forward) so modifier+scroll
+            // matches multi-finger swipes under the shared `direction` setting.
+            let continuous = int(CGEventField::ScrollWheelEventIsContinuous) != 0;
+            let inverted = !continuous
+                || h_delta.abs() <= 0.001
+                || objc2::rc::autoreleasepool(|_| {
+                    NSEvent::eventWithCGEvent(event)
+                        .is_none_or(|ns_event| ns_event.isDirectionInvertedFromDevice())
+                });
+            let delta = horizontal_scroll_delta(h_delta, v_delta, continuous, inverted);
 
             if delta.abs() > 0.001 {
                 _ = events.send(Event::Scroll { delta });
@@ -766,6 +809,11 @@ impl InputHandler {
     /// just landed and an overview gesture with more fingers may still be
     /// arriving (see [`LANDING_GRACE_SECS`]).
     fn send_swipe(&mut self, event: Event, configured_fingers: usize, timestamp: f64) {
+        // Arm scroll suppression even while holding swipes in the landing
+        // grace: macOS synthesizes horizontal `ScrollWheel` events alongside
+        // 3-finger motion immediately, and leaving `last_swipe_time` unset
+        // during the 80 ms grace lets a full swipe leak to the browser.
+        self.last_swipe_time = Some(Instant::now());
         let may_escalate_to_overview = self
             .config
             .overview_gesture_fingers()
@@ -777,7 +825,6 @@ impl InputHandler {
         self.flush_held_swipes();
         if let Some(events) = &self.events {
             _ = events.send(event);
-            self.last_swipe_time = Some(Instant::now());
         }
     }
 
@@ -906,6 +953,9 @@ impl InputHandler {
             if self.overview_tracking
                 && let Some(intercept) = self.overview_sample(&fingers, overview_fingers, timestamp)
             {
+                if intercept && !fingers.is_empty() {
+                    self.last_swipe_time = Some(Instant::now());
+                }
                 return intercept;
             }
             let overview = overview_fingers == Some(fingers.len())
@@ -919,6 +969,7 @@ impl InputHandler {
                 self.overview_touches = fingers.iter().map(|f| f.identity.clone()).collect();
                 self.previous_touches = fingers;
                 self.last_swipe_sample_timestamp = Some(timestamp);
+                self.last_swipe_time = Some(Instant::now());
                 // Swipes from the first fingers to land were the overview's.
                 self.held_swipes.clear();
                 self.overview_scroll_live = false;
@@ -929,14 +980,23 @@ impl InputHandler {
             }
             if !overview && !gesture_should_intercept(configured_fingers, fingers.len()) {
                 // AppKit interleaves phase events with an empty touch set
-                // between usable samples. They do not mean the fingers lifted.
-                // That's why empty finger counts don't trigger a reset.
+                // between usable samples. They do not mean the fingers lifted;
+                // swallow them while a swipe is active so macOS does not see
+                // stray gesture phases mid-swipe.
+                if should_intercept_empty_gesture(fingers.len(), self.previous_touches.len()) {
+                    return true;
+                }
                 if should_reset_swipe_samples(fingers.len(), self.previous_touches.len()) {
                     self.previous_touches.clear();
                     self.last_swipe_sample_timestamp = None;
                 }
                 return false;
             }
+            // Arm scroll suppression immediately on configured multi-finger
+            // contact (including `TouchpadDown` and sub-threshold frames) so
+            // macOS-synthesized `ScrollWheel` events cannot sneak through
+            // before the first dispatched swipe sample.
+            self.last_swipe_time = Some(Instant::now());
             if fingers.iter().any(|finger| finger.began) {
                 self.finger_landed_at = Some(timestamp);
                 self.invalid_device_size_warned = false;
@@ -1081,6 +1141,10 @@ fn should_reset_swipe_samples(actual_fingers: usize, previous_fingers: usize) ->
     actual_fingers != 0 && actual_fingers != previous_fingers
 }
 
+fn should_intercept_empty_gesture(actual_fingers: usize, previous_fingers: usize) -> bool {
+    actual_fingers == 0 && previous_fingers > 0
+}
+
 fn get_modifiers(eventflags: CGEventFlags) -> Modifiers {
     const MODIFIER_MASKS: [(Modifiers, u64); 8] = [
         (Modifiers::LALT, 0x0000_0020),
@@ -1111,6 +1175,31 @@ fn get_modifiers(eventflags: CGEventFlags) -> Modifiers {
         })
 }
 
+/// Converts macOS `CGEvent` scroll-wheel deltas into Paneru's horizontal
+/// gesture sign convention (matching [`swipe_movement`]: positive = fingers
+/// moving left / advancing forward through the strip, negative = right).
+///
+/// For continuous trackpad horizontal scrolls, macOS already applies its system
+/// "Natural scrolling" inversion (`isDirectionInvertedFromDevice`). Undoing
+/// that inversion recovers physical finger direction so two-finger
+/// modifier-scroll and multi-finger `NSTouch` swipes always agree under
+/// Paneru's single `direction = "Natural" | "Reversed"` setting.
+/// For discrete wheels and vertical-wheel fallback, macOS reports negative
+/// deltas for forward motion (right / down), so negating aligns them too.
+fn horizontal_scroll_delta(h_delta: f64, v_delta: f64, continuous: bool, inverted: bool) -> f64 {
+    if h_delta.abs() > 0.001 {
+        if continuous && !inverted {
+            h_delta
+        } else {
+            -h_delta
+        }
+    } else if v_delta.abs() > 0.001 {
+        -v_delta
+    } else {
+        0.0
+    }
+}
+
 fn physical_swipe_distance_cm(deltas: impl IntoIterator<Item = (f64, f64)>) -> Option<f64> {
     let (total, count) = deltas.into_iter().try_fold(
         (0.0, 0_u32),
@@ -1131,6 +1220,7 @@ mod tests {
     // Upstream's overview test uses these; the fork's wheel-scroll patch dropped
     // them from the module's imports.
     use crate::commands::{Direction, Operation};
+    use crate::config::swipe::focus_direction;
 
     #[test]
     fn escape_calls_off_a_drag_till_the_button_comes_up() {
@@ -1418,6 +1508,81 @@ mod tests {
         };
         assert!((delta + 0.002).abs() < 1e-12);
     }
+    #[test]
+    fn horizontal_scroll_delta_matches_swipe_sign_across_macos_direction_settings() {
+        // Trackpad fingers moving left:
+        // - macOS Natural scrolling ON (`inverted = true`): CGEvent reports h_delta < 0.
+        // - macOS Natural scrolling OFF (`inverted = false`): CGEvent reports h_delta > 0.
+        // Both must normalize to positive, matching `swipe_movement` (previous.x - current.x > 0).
+        assert!((horizontal_scroll_delta(-2.5, 0.0, true, true) - 2.5).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(2.5, 0.0, true, false) - 2.5).abs() < f64::EPSILON);
+
+        // Trackpad fingers moving right normalize to negative.
+        assert!((horizontal_scroll_delta(2.5, 0.0, true, true) + 2.5).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(-2.5, 0.0, true, false) + 2.5).abs() < f64::EPSILON);
+
+        // Discrete mouse horizontal/vertical wheels: negative macOS delta means forward -> positive.
+        assert!((horizontal_scroll_delta(-1.0, 0.0, false, false) - 1.0).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(0.0, -1.0, false, false) - 1.0).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(0.0, -1.0, true, true) - 1.0).abs() < f64::EPSILON);
+        assert!((horizontal_scroll_delta(0.0, 1.0, false, false) + 1.0).abs() < f64::EPSILON);
+
+        // Sub-threshold noise yields 0.0.
+        assert!(horizontal_scroll_delta(0.0005, -0.0005, true, true).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn horizontal_scroll_and_swipe_focus_the_same_direction() {
+        let touch = |x| {
+            [0usize, 1, 2]
+                .into_iter()
+                .map(|identity| Touch {
+                    identity,
+                    x,
+                    y: 0.5,
+                    device_width_points: 144.0,
+                    began: false,
+                    ended: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Fingers move left: x decreases from 0.6 to 0.4.
+        let Some(SwipeMovement::Horizontal {
+            delta: swipe_left, ..
+        }) = swipe_movement(&touch(0.6), &touch(0.4), |a, b| a == b)
+        else {
+            panic!("expected horizontal swipe");
+        };
+
+        for reversed in [false, true] {
+            let config = Config::try_from(if reversed {
+                "[swipe.gesture]\ndirection = 'Reversed'\n"
+            } else {
+                ""
+            })
+            .expect("valid test config");
+            let swipe_dir = focus_direction(config.swipe_gesture_direction(), swipe_left);
+            for (h_delta, inverted) in [(-2.0, true), (2.0, false)] {
+                let scroll_delta = horizontal_scroll_delta(h_delta, 0.0, true, inverted);
+                assert_eq!(
+                    focus_direction(config.swipe_gesture_direction(), scroll_delta),
+                    swipe_dir,
+                    "reversed={reversed}, inverted={inverted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn physical_swipe_distance_averages_finger_travel_and_preserves_sign() {
+        // 144 device points at 72 ppi is 5.08 cm wide; half its width is 2.54 cm.
+        let left = [(0.5, 144.0); 3];
+        assert_eq!(physical_swipe_distance_cm(left), Some(2.54));
+        let right = [(-0.5, 144.0); 4];
+        assert_eq!(physical_swipe_distance_cm(right), Some(-2.54));
+        assert_eq!(physical_swipe_distance_cm([(0.5, 0.0)]), None);
+    }
+
     const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
     const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
     const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
@@ -1616,6 +1781,10 @@ mod tests {
         );
         assert_eq!(handler.held_swipes.len(), 1);
         assert!(receiver.try_recv().is_err());
+        assert!(
+            handler.last_swipe_time.is_some(),
+            "swipes held during overview landing grace must still arm scroll suppression"
+        );
 
         handler.dispatch_swipe_movement(
             Some(SwipeMovement::Horizontal {
@@ -1635,6 +1804,97 @@ mod tests {
             receiver.try_recv(),
             Ok(Event::Swipe { delta, .. }) if (delta - 0.02).abs() < 1e-12
         ));
+    }
+
+    #[test]
+    fn scroll_suppression_carries_momentum_tail_past_fixed_window() {
+        let swipe_at = Instant::now();
+        let mut suppressing_momentum = false;
+
+        // During the swipe itself: Began/Changed/Ended are suppressed, no momentum yet.
+        assert!(should_suppress_swipe_scroll(
+            Some(swipe_at),
+            &mut suppressing_momentum,
+            SCROLL_PHASE_BEGAN,
+            0,
+            swipe_at + Duration::from_millis(50),
+        ));
+        assert!(!suppressing_momentum);
+
+        // Momentum starts inside the fixed window -> tail flag arms.
+        assert!(should_suppress_swipe_scroll(
+            Some(swipe_at),
+            &mut suppressing_momentum,
+            0,
+            1,
+            swipe_at + Duration::from_millis(200),
+        ));
+        assert!(suppressing_momentum);
+
+        // Momentum still coasting past 1200ms -> stays suppressed.
+        assert!(should_suppress_swipe_scroll(
+            Some(swipe_at),
+            &mut suppressing_momentum,
+            0,
+            2,
+            swipe_at + Duration::from_millis(1250),
+        ));
+        assert!(suppressing_momentum);
+
+        // Momentum End is suppressed and clears the tail flag.
+        assert!(should_suppress_swipe_scroll(
+            Some(swipe_at),
+            &mut suppressing_momentum,
+            0,
+            MOMENTUM_PHASE_END,
+            swipe_at + Duration::from_millis(1265),
+        ));
+        assert!(!suppressing_momentum);
+
+        // Next scroll passes straight through.
+        assert!(!should_suppress_swipe_scroll(
+            Some(swipe_at),
+            &mut suppressing_momentum,
+            SCROLL_PHASE_BEGAN,
+            0,
+            swipe_at + Duration::from_millis(1300),
+        ));
+    }
+
+    #[test]
+    fn deliberate_scroll_interrupts_momentum_tail_and_cap_bounds_stale_flag() {
+        let swipe_at = Instant::now();
+        let mut suppressing_momentum = true;
+
+        // A fresh user trackpad scroll (scroll_phase != 0) past 1200ms passes
+        // immediately and clears the momentum tail flag.
+        assert!(!should_suppress_swipe_scroll(
+            Some(swipe_at),
+            &mut suppressing_momentum,
+            SCROLL_PHASE_BEGAN,
+            0,
+            swipe_at + Duration::from_millis(1250),
+        ));
+        assert!(!suppressing_momentum);
+
+        // Even if macOS never delivers MomentumPhase::End, the hard upper bound
+        // stops suppressing momentum past GESTURE_MOMENTUM_MAX_SUPPRESS.
+        suppressing_momentum = true;
+        assert!(!should_suppress_swipe_scroll(
+            Some(swipe_at),
+            &mut suppressing_momentum,
+            0,
+            2,
+            swipe_at + GESTURE_MOMENTUM_MAX_SUPPRESS,
+        ));
+        assert!(!suppressing_momentum);
+    }
+
+    #[test]
+    fn empty_gesture_event_intercepted_only_during_active_swipe() {
+        assert!(should_intercept_empty_gesture(0, 3));
+        assert!(!should_intercept_empty_gesture(0, 0));
+        assert!(!should_intercept_empty_gesture(2, 3));
     }
 
     #[test]

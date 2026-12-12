@@ -1,12 +1,15 @@
 use bevy::ecs::change_detection::DetectChangesMut;
 use bevy::ecs::component::ComponentIdFor;
-use bevy::ecs::entity::Entity;
+use bevy::ecs::entity::{Entity, EntityHashMap};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::lifecycle::{Add, Insert, Remove, RemovedComponents};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Has, With, Without};
-use bevy::ecs::system::{Commands, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single};
+use bevy::ecs::resource::Resource;
+use bevy::ecs::system::{
+    Commands, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
+};
 use bevy::ecs::world::EntityWorldMut;
 use bevy::math::IRect;
 use bevy::time::{Time, Timer, TimerMode};
@@ -18,8 +21,9 @@ use tracing::{Level, debug, error, info, instrument, trace, warn};
 
 use super::{
     ActiveDisplayMarker, BProcess, FloatsWhenRestored, FocusedMarker, FreshMarker,
-    MissionControlActive, OpenedFrom, PreviousManagedStrip, RetryFrontSwitch,
-    SelectedVirtualMarker, SpawnWindowTrigger, StrayFocusEvent, SystemTheme, Timeout, Unmanaged,
+    MissionControlActive, OpenedFrom, PendingDestroyCheck, PreviousManagedStrip, Rejoin,
+    RetryFrontSwitch, SelectedVirtualMarker, SpawnWindowTrigger, StrayFocusEvent, SystemTheme,
+    Timeout, Unmanaged,
 };
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
@@ -30,7 +34,8 @@ use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
     ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, Initializing, LayoutPosition,
     Position, RepositionMarker, ResizeAnchor, ResizeMarker, RestoreWindowState, Scrolling,
-    SendMessageTrigger, SpawnCommandsExt, VerifyWindowPosition, WidthRatio, WindowProperties,
+    SendMessageTrigger, SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio,
+    WindowProperties,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{
@@ -39,6 +44,28 @@ use crate::manager::{
 };
 use crate::platform::WinID;
 use crate::util::{round_px, symlink_target};
+
+/// Per-frame cache of `app.focused_window_id()` results already read in
+/// `UpdateSet::Events` (`front_switched_trigger`, `retry_front_switch`),
+/// drained by `window_focused_trigger` in `UpdateSet::Focus` of the same frame
+/// so app switches do not issue a second synchronous AX round-trip.
+#[derive(Resource, Default)]
+pub(crate) struct ConfirmedAppFocus(EntityHashMap<WinID>);
+
+impl ConfirmedAppFocus {
+    pub(crate) fn record(&mut self, app_entity: Entity, window_id: WinID) {
+        self.0.insert(app_entity, window_id);
+    }
+}
+
+#[derive(SystemParam)]
+pub(super) struct FocusTriggerState<'w, 's> {
+    restore_guards: Query<'w, 's, (Entity, &'static RestoreFocusMarker)>,
+    verifying_focus: Query<'w, 's, (), With<VerifyFocus>>,
+    focus_history: ResMut<'w, FocusHistory>,
+    confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
+    global_state: GlobalState<'w>,
+}
 
 /// The display currently in front, paired with the Dock's edge — together they
 /// give the usable viewport a window has to be fitted into.
@@ -167,6 +194,7 @@ pub(super) fn front_switched_trigger(
     processes: Query<(&BProcess, &Children)>,
     applications: Query<&Application>,
     window_manager: Res<WindowManager>,
+    mut confirmed_focus: Option<ResMut<ConfirmedAppFocus>>,
     mut config: GlobalState,
     mut commands: Commands,
 ) {
@@ -200,6 +228,9 @@ pub(super) fn front_switched_trigger(
         if let Ok(focused_id) = app.focused_window_id().inspect_err(|err| {
             warn!("can not get current focus: {err}");
         }) {
+            if let Some(confirmed) = confirmed_focus.as_mut() {
+                confirmed.record(app_entity, focused_id);
+            }
             if let Some(point) = window_manager.cursor_position()
                 && window_manager
                     .find_window_at_point(&point)
@@ -288,12 +319,18 @@ pub(super) fn window_focused_trigger(
     mut messages: MessageReader<Event>,
     applications: Query<&Application>,
     mut workspaces: Query<(Entity, &mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
-    restore_guards: Query<(Entity, &RestoreFocusMarker)>,
-    mut focus_history: ResMut<FocusHistory>,
-    global_state: GlobalState,
+    mut focus_state: FocusTriggerState,
     mut ctx: WindowCtx,
 ) {
     const STRAY_FOCUS_RETRY_SEC: u64 = 2;
+
+    // Drain any same-frame `app.focused_window_id()` results recorded in
+    // `UpdateSet::Events` unconditionally so entries never leak across frames.
+    let mut frame_app_focus: EntityHashMap<Option<WinID>> = focus_state
+        .confirmed_focus
+        .as_mut()
+        .map(|confirmed| confirmed.0.drain().map(|(k, v)| (k, Some(v))).collect())
+        .unwrap_or_default();
 
     let initial_focused = ctx
         .windows
@@ -334,23 +371,39 @@ pub(super) fn window_focused_trigger(
         // decided to show. Follow it to that window rather than dropping the
         // event: dropping it leaves the strip parked where it was, so Cmd-Tab
         // into a tabbed terminal looks like nothing happened.
-        let (window, entity, window_id) = match app.focused_window_id() {
-            Ok(current) if current != window_id => {
-                match ctx.windows.find_parent(current) {
-                    Some((current_window, current_entity, current_parent))
-                        if current_parent == parent =>
-                    {
-                        debug!(
-                            "app {} reports window {current} focused, not {window_id}; following it",
-                            app.name()
-                        );
-                        (current_window, current_entity, current)
-                    }
-                    // Nothing we track answers to that id, so the event really
-                    // is stale.
-                    _ => continue,
+        //
+        // Avoid redundant synchronous AX IPC in two cases:
+        // 1. An echo for the non-tabbed window we just asked macOS to focus
+        //    (`VerifyFocus` still checks on timeout if the app actually refused).
+        // 2. Same-frame hits already read by `front_switched_trigger`,
+        //    `retry_front_switch`, or an earlier `WindowFocused` in this batch.
+        let skip_ax_recheck = current_focused.is_some_and(|(_, id)| id == window_id)
+            && focus_state.verifying_focus.contains(entity)
+            && !workspaces.iter().any(|(_, strip, _)| strip.tabbed(entity));
+
+        let app_focused_id = if skip_ax_recheck {
+            Some(window_id)
+        } else {
+            *frame_app_focus
+                .entry(parent)
+                .or_insert_with(|| app.focused_window_id().ok())
+        };
+
+        let (window, entity, window_id) = match app_focused_id {
+            Some(current) if current != window_id => match ctx.windows.find_parent(current) {
+                Some((current_window, current_entity, current_parent))
+                    if current_parent == parent =>
+                {
+                    debug!(
+                        "app {} reports window {current} focused, not {window_id}; following it",
+                        app.name()
+                    );
+                    (current_window, current_entity, current)
                 }
-            }
+                // Nothing we track answers to that id, so the event really
+                // is stale.
+                _ => continue,
+            },
             _ => (window, entity, window_id),
         };
 
@@ -415,7 +468,9 @@ pub(super) fn window_focused_trigger(
         // same entity would otherwise skip the write.
         if let Some(workspace_id) = owning_workspace_id.or(active_workspace_id) {
             let unmanaged = ctx.windows.get_managed(entity).and_then(|(_, _, u)| u);
-            focus_history.record(workspace_id, entity, unmanaged);
+            focus_state
+                .focus_history
+                .record(workspace_id, entity, unmanaged);
         }
 
         // The restore guard absorbs the OS focus acknowledgment from a restore;
@@ -423,7 +478,7 @@ pub(super) fn window_focused_trigger(
         // placed it. It may fire twice (front_switched_trigger synthesizes a
         // duplicate), so a match keeps the guard; focus moving elsewhere despawns it.
         let mut restored_focus = false;
-        for (guard_entity, guard) in &restore_guards {
+        for (guard_entity, guard) in &focus_state.restore_guards {
             if guard.entity == entity {
                 restored_focus = true;
             } else if let Ok(mut entity_commands) = ctx.commands.get_entity(guard_entity) {
@@ -440,7 +495,9 @@ pub(super) fn window_focused_trigger(
             // information, so it must not re-derive the strip offset — that
             // threw away a manual centering. Expose the window if it has been
             // scrolled off an edge, and otherwise leave the strip alone.
-            if !global_state.skip_reshuffle() && !global_state.initializing() {
+            if !focus_state.global_state.skip_reshuffle()
+                && !focus_state.global_state.initializing()
+            {
                 ctx.commands.ensure_visible(entity);
             }
             continue;
@@ -788,6 +845,7 @@ pub(super) fn window_unmanaged_trigger(
         .flatten();
     for mut item in &mut workspaces {
         if item.strip.contains(entity) {
+            remember_managed_strip(entity, &item.strip, Rejoin::VisibleRow, &mut ctx.commands);
             item.remove_preserving_focus(entity, focused, &ctx.windows, &displays, &ctx.config);
         }
     }
@@ -821,7 +879,7 @@ pub(super) fn window_unmanaged_trigger(
         let h = round_px(f64::from(display_bounds.height()) * rh);
         ctx.commands.reposition_entity(entity, Origin::new(x, y));
         ctx.commands.resize_entity(entity, Size::new(w, h));
-    } else if initializing.is_none() && !properties.floating() {
+    } else if initializing.is_none() && !properties.floating(window) {
         let max_width = display_bounds.width() * UNMANAGED_MAX_SCREEN_RATIO_NUM
             / UNMANAGED_MAX_SCREEN_RATIO_DEN;
         let max_height = display_bounds.height() * UNMANAGED_MAX_SCREEN_RATIO_NUM
@@ -847,12 +905,18 @@ pub(super) fn window_unmanaged_trigger(
     }
 }
 
-fn remember_managed_strip(entity: Entity, strip: &LayoutStrip, commands: &mut Commands) {
+fn remember_managed_strip(
+    entity: Entity,
+    strip: &LayoutStrip,
+    rejoin: Rejoin,
+    commands: &mut Commands,
+) {
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
         entity_commands.try_insert(PreviousManagedStrip {
             workspace_id: strip.id(),
             virtual_index: strip.virtual_index,
             index: strip.index_of(entity).unwrap_or(strip.len()),
+            rejoin,
         });
     }
 }
@@ -894,10 +958,39 @@ pub(super) fn window_minimized_trigger(
                 );
             }
             if item.strip.contains(entity) {
-                remember_managed_strip(entity, &item.strip, &mut ctx.commands);
+                remember_managed_strip(entity, &item.strip, Rejoin::AnyRow, &mut ctx.commands);
                 item.remove_preserving_focus(entity, focused, &ctx.windows, &displays, &ctx.config);
             }
         }
+    }
+}
+
+fn apply_retile_defaults(
+    entity: Entity,
+    display_bounds: IRect,
+    properties: &WindowProperties,
+    ctx: &mut WindowCtx,
+) {
+    // A window that opened floating never got the padding that
+    // `apply_window_defaults` gives a tiled one.
+    let (horizontal, vertical) = clamped_window_padding(properties);
+    if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+        entity_commands.queue_silenced(move |mut entity: EntityWorldMut| {
+            if let Some(mut window) = entity.get_mut::<Window>() {
+                window.set_padding(WindowPadding::Vertical(vertical));
+                window.set_padding(WindowPadding::Horizontal(horizontal));
+            }
+        });
+    }
+
+    // Re-managing an existing window (e.g. after un-floating it) retains
+    // its width under the dynamic rule. Fixed rules keep their old behavior.
+    if let Some(width_ratio) = properties.fixed_width_ratio() {
+        let (_, pad_right, _, pad_left) = ctx.config.edge_padding();
+        let padded_width = display_bounds.width() - pad_left - pad_right;
+        let width = round_px(f64::from(padded_width) * width_ratio);
+        let height = display_bounds.height();
+        ctx.commands.resize_entity(entity, Size::new(width, height));
     }
 }
 
@@ -940,10 +1033,17 @@ pub(super) fn window_managed_trigger(
     debug!("Entity {entity} is managed again.");
     let (display, dock) = *active_display;
     let display_bounds = display.actual_display_bounds(dock, &ctx.config);
-    let mut insert_at = previous_strips
+    let previous = previous_strips
         .get(entity)
         .ok()
-        .map(|previous| previous.index);
+        .copied()
+        .filter(|previous| {
+            previous.rejoin == Rejoin::AnyRow
+                || workspaces
+                    .iter()
+                    .any(|(_, strip, _, active)| active && previous.came_from(strip))
+        });
+    let mut insert_at = previous.map(|previous| previous.index);
 
     if let Some(window) = ctx.windows.get(entity)
         && let Some((_, app)) = ctx
@@ -953,32 +1053,14 @@ pub(super) fn window_managed_trigger(
     {
         let properties = WindowProperties::new(app, window, &ctx.config);
 
-        // A window that opened floating never got the padding that
-        // `apply_window_defaults` gives a tiled one.
-        let (horizontal, vertical) = clamped_window_padding(&properties);
-        if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
-            entity_commands.queue_silenced(move |mut entity: EntityWorldMut| {
-                if let Some(mut window) = entity.get_mut::<Window>() {
-                    window.set_padding(WindowPadding::Vertical(vertical));
-                    window.set_padding(WindowPadding::Horizontal(horizontal));
-                }
-            });
-        }
+        apply_retile_defaults(entity, display_bounds, &properties, &mut ctx);
 
-        // Re-managing an existing window (e.g. after un-floating it) retains
-        // its width under the dynamic rule. Fixed rules keep their old behavior.
-        if let Some(width_ratio) = properties.fixed_width_ratio() {
-            let (_, pad_right, _, pad_left) = ctx.config.edge_padding();
-            let padded_width = display_bounds.width() - pad_left - pad_right;
-            let width = round_px(f64::from(padded_width) * width_ratio);
-            let height = display_bounds.height();
-            ctx.commands.resize_entity(entity, Size::new(width, height));
+        // A visible slot from a manual float takes precedence over the rule.
+        if previous.is_none_or(|previous| previous.rejoin == Rejoin::AnyRow) {
+            insert_at = properties.insertion().or(insert_at);
         }
-
-        insert_at = properties.insertion().or(insert_at);
     }
 
-    let previous = previous_strips.get(entity).ok().copied();
     for (_, mut strip, _, _) in &mut workspaces {
         strip.remove(entity);
     }
@@ -988,8 +1070,7 @@ pub(super) fn window_managed_trigger(
     let mut landed_in = None;
     if let Some(previous) = previous {
         for (strip_entity, mut strip, _, active) in &mut workspaces {
-            if strip.id() == previous.workspace_id && strip.virtual_index == previous.virtual_index
-            {
+            if previous.came_from(&strip) {
                 strip.insert_at(insert_at.unwrap_or(previous.index), entity);
                 landed_in = Some((strip_entity, active));
                 break;
@@ -1056,22 +1137,24 @@ pub(super) fn window_managed_trigger(
 /// * `active_display` - The active display and its layout strip.
 /// * `apps` - A query for all applications.
 /// * `global_state` - Focus-follows-mouse and reshuffle flags.
-/// * `focus_history` - Per-workspace record of what was focused last.
 /// * `windows` - A query for all windows with their parent.
 /// * `openers` - The window each window was opened from, if any.
+/// * `window_manager` - Platform queries for lock state and active displays.
 /// * `commands` - Bevy commands to despawn entities and trigger events.
-#[instrument(level = Level::DEBUG, skip_all)]
 #[allow(clippy::too_many_arguments)]
+#[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn window_destroyed_trigger(
     mut messages: MessageReader<Event>,
     active_display: ActiveDisplay,
     mut apps: Query<&mut Application>,
     mut global_state: GlobalState,
-    mut focus_history: ResMut<FocusHistory>,
     windows: Windows,
     openers: Query<&OpenedFrom>,
+    window_manager: Res<WindowManager>,
     mut commands: Commands,
 ) {
+    let mut destroy_suppressed: Option<bool> = None;
+
     for event in messages.read() {
         let Event::WindowDestroyed { window_id, source } = &event else {
             continue;
@@ -1081,6 +1164,24 @@ pub(super) fn window_destroyed_trigger(
             debug!("Duplicate event: window {window_id} already destroyed.");
             continue;
         };
+
+        // While the screen is locked, or while macOS reports no displays or a
+        // display with no spaces yet, display reconfiguration moves windows across
+        // spaces and emits destroy events for windows that are still alive. Keep
+        // them here and tag them with `PendingDestroyCheck` so
+        // `cleanup_unordered_windows` verifies liveness once unlocked and settled
+        // (including floating, minimized/hidden, and native-tabbed windows).
+        if *destroy_suppressed
+            .get_or_insert_with(|| window_manager.screen_locked_or_displays_unsettled())
+        {
+            debug!(
+                "Window {window_id} destroy ({source:?}) deferred while the screen is locked or displays are unsettled."
+            );
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(PendingDestroyCheck::new());
+            }
+            continue;
+        }
 
         // Only the SLS notification is ambiguous — it also fires when a window merely leaves a
         // space, so it needs confirming. A `kAXUIElementDestroyedNotification` means the AX element
@@ -1114,7 +1215,6 @@ pub(super) fn window_destroyed_trigger(
             &mut global_state,
             &mut commands,
         );
-        focus_history.forget(entity);
 
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_despawn();
@@ -1349,7 +1449,7 @@ pub(super) fn apply_window_defaults(
         let initializing = initializing.is_some();
 
         // Do not add padding to floating windows.
-        if properties.floating() {
+        if properties.floating(window) {
             // Skip grid_ratios during init: we don't know this window's display.
             if !initializing && let Some((rx, ry, rw, rh)) = properties.grid_ratios() {
                 let bounds = active_display.actual_bounds(&config);
@@ -1380,13 +1480,13 @@ pub(super) fn apply_window_defaults(
             let new_width = round_px(display_width * width);
             let height = window.frame().height();
             window.resize(Size::new(new_width, height));
-            // Re-read the actual OS size: the app may enforce a minimum width
-            // that differs from our request.
-            if let Ok(frame) = window.update_frame().inspect_err(|err| error!("{err}")) {
-                position.0 = frame.min;
-                bounds.bypass_change_detection().0 = frame.size();
-                width_ratio.0 = f64::from(frame.width()) / display_width;
-            }
+            // `WindowOS::resize` already reads back the post-clamp AX frame
+            // (including any app-enforced minimum width), so reuse `window.frame()`
+            // instead of issuing a redundant AX IPC round-trip.
+            let frame = window.frame();
+            position.0 = frame.min;
+            bounds.bypass_change_detection().0 = frame.size();
+            width_ratio.0 = f64::from(frame.width()) / display_width;
         }
     }
 }
@@ -1512,7 +1612,7 @@ pub(super) fn apply_window_positions(
 
         let properties = WindowProperties::new(app, window, &ctx.config);
 
-        if properties.floating() {
+        if properties.floating(window) {
             if let Some(mut strip) = workspaces
                 .iter_mut()
                 .find_map(|(_, strip, _, _, _, _)| strip.contains(entity).then_some(strip))
@@ -1703,8 +1803,12 @@ pub(super) fn window_removal_trigger(
     windows: Windows,
     initializing: Option<Res<Initializing>>,
     config: Res<Config>,
+    focus_history: Option<ResMut<FocusHistory>>,
 ) {
     let entity = trigger.event().entity;
+    if let Some(mut focus_history) = focus_history {
+        focus_history.forget(entity);
+    }
     let focused = initializing
         .is_none()
         .then(|| windows.focused().map(|(_, focused)| focused))
@@ -1930,9 +2034,7 @@ pub(super) fn settle_refused_resize(
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<AwaitResize>();
         }
-        if destination_x(position, reposition) != wait.x {
-            continue;
-        }
+        let stayed_in_place = destination_x(position, reposition) == wait.x;
         let Some(column) = column else {
             continue;
         };
@@ -1959,7 +2061,7 @@ pub(super) fn settle_refused_resize(
             if member == entity {
                 refused = !sizes_match(size, wait.requested);
             }
-            if focused && destination_x(position, reposition) == wait.x {
+            if stayed_in_place && focused && destination_x(position, reposition) == wait.x {
                 owner = Some(member);
             }
         }

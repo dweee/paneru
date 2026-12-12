@@ -14,10 +14,10 @@ use objc2_core_foundation::{
     CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
     kCFBooleanFalse, kCFBooleanTrue,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use stdext::function_name;
@@ -26,8 +26,8 @@ use tracing::{Level, debug, instrument, trace, warn};
 
 use super::skylight::{
     _AXUIElementGetWindow, _SLPSSetFrontProcessWithOptions, AXUIElementCopyAttributeValue,
-    AXUIElementPerformAction, AXUIElementSetAttributeValue, SLPSPostEventRecordTo,
-    SLSWindowIteratorAdvance,
+    AXUIElementIsAttributeSettable, AXUIElementPerformAction, AXUIElementSetAttributeValue,
+    SLPSPostEventRecordTo, SLSWindowIteratorAdvance,
 };
 use crate::config::Config;
 use crate::errors::{Error, Result};
@@ -38,6 +38,146 @@ use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
 /// The registry lock only looks up per-app locks; AX calls never hold it.
 static ENHANCED_UI_STATES: LazyLock<Mutex<HashMap<Pid, Arc<Mutex<EnhancedUiState>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Dedicated background worker for `kAXRaiseAction` IPCs so raising windows
+/// never blocks the main thread or `CGEventTap` behind a slow target app.
+static AX_RAISE_WORKER: LazyLock<AxRaiseWorker> = LazyLock::new(AxRaiseWorker::spawn);
+
+/// Maximum number of pending ordered raises (`raise_without_focus`) retained
+/// if a target application hangs while the user switches workspaces repeatedly.
+const MAX_ORDERED_RAISES: usize = 32;
+
+enum RaiseItem<T> {
+    Ordered(T),
+    Focus(T),
+}
+
+/// Queue feeding [`AxRaiseWorker`]:
+/// - Ordered raises (`raise_without_focus`) preserve FIFO z-order (bounded by
+///   [`MAX_ORDERED_RAISES`], dropping oldest ordered entries if saturated).
+/// - Focus raises (`focus_with_raise`) are latest-wins: a newer focus raise
+///   replaces any unstarted focus raise and appends at the back so it finishes
+///   above any preceding ordered raises.
+struct RaiseQueue<T> {
+    items: VecDeque<RaiseItem<T>>,
+}
+
+impl<T> Default for RaiseQueue<T> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> RaiseQueue<T> {
+    fn push_ordered(&mut self, item: T) {
+        let ordered_count = self
+            .items
+            .iter()
+            .filter(|existing| matches!(existing, RaiseItem::Ordered(_)))
+            .count();
+        if ordered_count >= MAX_ORDERED_RAISES
+            && let Some(oldest) = self
+                .items
+                .iter()
+                .position(|existing| matches!(existing, RaiseItem::Ordered(_)))
+        {
+            self.items.remove(oldest);
+        }
+        self.items.push_back(RaiseItem::Ordered(item));
+    }
+
+    fn push_focus(&mut self, item: T) {
+        self.items
+            .retain(|existing| !matches!(existing, RaiseItem::Focus(_)));
+        self.items.push_back(RaiseItem::Focus(item));
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.items.pop_front().map(|item| match item {
+            RaiseItem::Ordered(value) | RaiseItem::Focus(value) => value,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+type RaiseWorkerState = (Mutex<RaiseQueue<CFRetained<AXUIWrapper>>>, Condvar);
+
+struct AxRaiseWorker {
+    state: Option<Arc<RaiseWorkerState>>,
+}
+
+impl AxRaiseWorker {
+    fn spawn() -> Self {
+        let state = Arc::new((Mutex::new(RaiseQueue::default()), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        match thread::Builder::new()
+            .name("paneru-ax-raise".to_string())
+            .spawn(move || Self::run(&worker_state))
+        {
+            Ok(_) => Self { state: Some(state) },
+            Err(err) => {
+                warn!("failed to spawn paneru-ax-raise worker; raising synchronously: {err}");
+                Self { state: None }
+            }
+        }
+    }
+
+    fn run(state: &RaiseWorkerState) {
+        let (lock, condvar) = state;
+        loop {
+            let element = {
+                let mut queue = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while queue.is_empty() {
+                    queue = condvar
+                        .wait(queue)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                queue.pop()
+            };
+            if let Some(element) = element {
+                objc2::rc::autoreleasepool(|_| perform_ax_raise(&element));
+            }
+        }
+    }
+
+    fn enqueue_focus(&self, element: CFRetained<AXUIWrapper>) {
+        let Some(state) = self.state.as_ref() else {
+            perform_ax_raise(&element);
+            return;
+        };
+        let (lock, condvar) = &**state;
+        let mut queue = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.push_focus(element);
+        condvar.notify_one();
+    }
+
+    fn enqueue_ordered(&self, element: CFRetained<AXUIWrapper>) {
+        let Some(state) = self.state.as_ref() else {
+            perform_ax_raise(&element);
+            return;
+        };
+        let (lock, condvar) = &**state;
+        let mut queue = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.push_ordered(element);
+        condvar.notify_one();
+    }
+}
+
+fn perform_ax_raise(element: &AXUIWrapper) {
+    let action = CFString::from_static_str(kAXRaiseAction);
+    unsafe { AXUIElementPerformAction(element.as_ptr(), &action) };
+}
 
 /// How long `AXEnhancedUserInterface` stays disabled after an app's last window
 /// operation. An animation writes every frame; restoring the flag between
@@ -355,6 +495,30 @@ fn alive_after_role_read(ax_error: OSStatus) -> bool {
     ax_error != kAXErrorInvalidUIElement
 }
 
+/// Resolves whether a window is resizable from an `AXUIElementIsAttributeSettable`
+/// probe, caching the result once a definitive non-transient answer is read.
+///
+/// Transient AX failures fail open (`true`) without caching. Native fullscreen
+/// temporarily makes `AXSize` non-settable on macOS, so `Ok(false)` while
+/// fullscreen also returns `true` without poisoning the cache.
+fn resolve_resizable(
+    cache: &OnceLock<bool>,
+    probe_settable: impl FnOnce() -> Result<bool>,
+    is_full_screen: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(&resizable) = cache.get() {
+        return resizable;
+    }
+    let Ok(resizable) = probe_settable() else {
+        return true;
+    };
+    if !resizable && is_full_screen() {
+        return true;
+    }
+    let _ = cache.set(resizable);
+    resizable
+}
+
 fn read_enhanced_ui(app_element: &CFRetained<AXUIWrapper>) -> Result<EnhancedUiFlag> {
     let name = CFString::from_static_str("AXEnhancedUserInterface");
     let mut attribute: *mut CFType = null_mut();
@@ -481,6 +645,10 @@ pub trait WindowApi: Send + Sync {
     fn is_alive(&self) -> bool;
     fn is_minimized(&self) -> bool;
     fn is_full_screen(&self) -> bool;
+    /// Whether the app lets the window's size change. Cached after the first
+    /// definitive read; failed reads and native fullscreen windows count as
+    /// resizable without poisoning the cache.
+    fn is_resizable(&self) -> bool;
     fn reposition(&mut self, origin: Origin);
     fn resize(&mut self, size: Size);
     fn update_frame(&mut self) -> Result<IRect>;
@@ -582,6 +750,9 @@ pub struct WindowOS {
     /// Never caches `AXUnknown`: some apps report it briefly while a window
     /// is still being created.
     subrole: OnceLock<String>,
+    /// Cached result of `AXUIElementIsAttributeSettable(kAXSizeAttribute)`.
+    /// Failed reads and temporary native-fullscreen states are not cached.
+    resizable: OnceLock<bool>,
 }
 
 impl WindowOS {
@@ -632,6 +803,7 @@ impl WindowOS {
             title: RwLock::new(None),
             role: OnceLock::new(),
             subrole: OnceLock::new(),
+            resizable: OnceLock::new(),
         };
 
         let forced = window.is_forced_manage(config, bundle_id);
@@ -970,6 +1142,25 @@ impl WindowApi for WindowOS {
         self.ax_element.full_screen().unwrap_or(false)
     }
 
+    fn is_resizable(&self) -> bool {
+        resolve_resizable(
+            &self.resizable,
+            || {
+                let mut settable = 0;
+                unsafe {
+                    AXUIElementIsAttributeSettable(
+                        self.ax_element.as_ptr(),
+                        CFString::from_static_str(kAXSizeAttribute).as_ref(),
+                        &mut settable,
+                    )
+                }
+                .to_result(function_name!())
+                .map(|()| settable != 0)
+            },
+            || self.is_full_screen(),
+        )
+    }
+
     #[instrument(level = Level::TRACE)]
     fn reposition(&mut self, origin: Origin) {
         if self.frame.min == origin {
@@ -1044,16 +1235,13 @@ impl WindowApi for WindowOS {
         }
     }
 
-    /// Updates the internal `frame` of the window by querying its current position and size from the Accessibility API.
-    /// It also updates the `width_ratio`.
-    ///
-    /// # Arguments
-    ///
-    /// * `display_bounds` - An optional `CGRect` representing the bounds of the display the window is on.
+    /// Updates the internal `frame` of the window by querying its current
+    /// position and size from the Accessibility API (`kAXPositionAttribute` +
+    /// `kAXSizeAttribute`), expanded by any configured per-window padding.
     ///
     /// # Returns
     ///
-    /// `Ok(())` if the frame is updated successfully, otherwise `Err(Error)`.
+    /// `Ok(IRect)` with the updated padded frame if successful, otherwise `Err(Error)`.
     fn update_frame(&mut self) -> Result<IRect> {
         let window_ref = self.ax_element.as_ptr();
 
@@ -1091,11 +1279,8 @@ impl WindowApi for WindowOS {
                 NonNull::from(&mut frame.size).as_ptr().cast(),
             );
         }
-        // if (CGRectEqualToRect(new_frame, window->frame)) {
-        //     debug("%s:DEBOUNCED %s %d\n", __FUNCTION__, window->application->name, window->id);
-        // }
-        self.frame = irect_from(frame);
 
+        self.frame = irect_from(frame);
         self.frame.min.x -= self.horizontal_padding;
         self.frame.min.y -= self.vertical_padding;
         self.frame.max.x += self.horizontal_padding;
@@ -1147,6 +1332,11 @@ impl WindowApi for WindowOS {
     }
 
     /// Focuses the window and raises it to the front.
+    ///
+    /// `SkyLight` front/key activation stays synchronous on the main thread so
+    /// keyboard routing switches immediately; the cross-process `kAXRaiseAction`
+    /// IPC is dispatched to [`AX_RAISE_WORKER`] (latest-wins) so slow target
+    /// apps cannot stall the main loop or `CGEventTap`.
     #[instrument(level = Level::DEBUG)]
     fn focus_with_raise(&self, psn: ProcessSerialNumber) {
         let window_id = self.id();
@@ -1154,16 +1344,12 @@ impl WindowApi for WindowOS {
             _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
         }
         self.make_key_window(&psn);
-        let element_ref = self.ax_element.as_ptr();
-        let action = CFString::from_static_str(kAXRaiseAction);
-        unsafe { AXUIElementPerformAction(element_ref, &action) };
+        AX_RAISE_WORKER.enqueue_focus(self.ax_element.clone());
     }
 
     #[instrument(level = Level::DEBUG)]
     fn raise_without_focus(&self) {
-        let element_ref = self.ax_element.as_ptr();
-        let action = CFString::from_static_str(kAXRaiseAction);
-        unsafe { AXUIElementPerformAction(element_ref, &action) };
+        AX_RAISE_WORKER.enqueue_ordered(self.ax_element.clone());
     }
 
     fn pid(&self) -> Result<Pid> {
@@ -1699,6 +1885,47 @@ mod tests {
     }
 
     #[test]
+    fn resizable_skips_errors_and_fullscreen_then_caches_definitive_reads() {
+        let cache = OnceLock::new();
+
+        // Transient AX failure fails open without caching.
+        assert!(resolve_resizable(
+            &cache,
+            || Err(Error::Generic("busy".into())),
+            || panic!("is_full_screen must not be queried on AX error"),
+        ));
+        assert!(cache.get().is_none());
+
+        // Native fullscreen temporarily marks AXSize non-settable; must not
+        // float or poison the cache.
+        assert!(resolve_resizable(&cache, || Ok(false), || true));
+        assert!(cache.get().is_none());
+
+        // Non-fullscreen fixed-size window caches `false` and skips re-probing.
+        assert!(!resolve_resizable(&cache, || Ok(false), || false));
+        assert_eq!(cache.get(), Some(&false));
+        assert!(!resolve_resizable(
+            &cache,
+            || panic!("cached resizable state must not re-probe AX"),
+            || panic!("cached resizable state must not re-check fullscreen"),
+        ));
+
+        // Normal resizable window caches `true` without checking fullscreen.
+        let resizable_cache = OnceLock::new();
+        assert!(resolve_resizable(
+            &resizable_cache,
+            || Ok(true),
+            || panic!("is_full_screen must not be queried when AXSize is settable"),
+        ));
+        assert_eq!(resizable_cache.get(), Some(&true));
+        assert!(resolve_resizable(
+            &resizable_cache,
+            || panic!("cached resizable state must not re-probe AX"),
+            || panic!("cached resizable state must not re-check fullscreen"),
+        ));
+    }
+
+    #[test]
     fn enhanced_ui_read_errors_are_retried_without_acquiring() {
         let state = Arc::new(Mutex::new(EnhancedUiState::default()));
         let read_error = acquire_enhanced_ui(
@@ -1859,5 +2086,43 @@ mod tests {
         let previous = IRect::new(0, 40, 800, 640);
         let completed = IRect::new(0, 40, 4112, 640);
         assert_eq!(resize_staging_origin(previous, completed, 4112), None);
+    }
+
+    #[test]
+    fn raise_queue_focus_supersedes_earlier_focus_and_preserves_ordered_z_order() {
+        let mut queue = RaiseQueue::default();
+
+        // Rapid focus raises coalesce to the latest target.
+        queue.push_focus(10);
+        queue.push_focus(20);
+        queue.push_focus(30);
+        assert_eq!(queue.pop(), Some(30));
+        assert_eq!(queue.pop(), None);
+
+        // Ordered raises stay FIFO, and a trailing focus raise finishes on top
+        // while superseding any earlier queued focus raise.
+        queue.push_ordered(1);
+        queue.push_focus(10);
+        queue.push_ordered(2);
+        queue.push_focus(20);
+        assert_eq!(queue.pop(), Some(1));
+        assert_eq!(queue.pop(), Some(2));
+        assert_eq!(queue.pop(), Some(20));
+        assert_eq!(queue.pop(), None);
+
+        // Saturated ordered raises drop oldest ordered entries without dropping
+        // the pending focus raise.
+        queue.push_focus(999);
+        for id in 0..(MAX_ORDERED_RAISES + 5) {
+            queue.push_ordered(id);
+        }
+        let mut drained = Vec::new();
+        while let Some(item) = queue.pop() {
+            drained.push(item);
+        }
+        assert_eq!(drained.len(), MAX_ORDERED_RAISES + 1);
+        assert_eq!(drained[0], 999);
+        assert_eq!(drained[1], 5);
+        assert_eq!(*drained.last().unwrap(), MAX_ORDERED_RAISES + 4);
     }
 }

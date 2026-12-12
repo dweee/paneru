@@ -259,7 +259,7 @@ https://github.com/karinushka/paneru/blob/3790b01f8d65df5d9000142db7cf25f9270dcc
 | :--- | :--- |
 | `window_focus_west` / `_east` | Focus window to the left/right. |
 | `window_focus_north` / `_south` | Focus window above/below. If no window exists, switches focus to the display in that direction. |
-| `window_focus_first` / `_last` | Jump to the start/end of the strip. |
+| `window_focus_first` / `_last` | Jump to the start/end of the strip. In a split stack, restore the window that had focus last. |
 | `window_focus_managed` | Switch to a previously focused window on this workspace. |
 | `window_focus_unmanaged` | Switch to a previously focused floating window on this workspace. |
 | `window_swap_west` / `_east` | Swap current window with neighbor. |
@@ -371,6 +371,9 @@ structured `paneru query` responses and `paneru subscribe` event stream.
 
 Paneru can also switch, create, close, reorder, and move/pin windows across native macOS Spaces (Mission Control Desktops) directly via `SkyLight` / `WMBridge`, bypassing macOS's slow slide animations.
 
+> [!NOTE]
+> Starting with macOS 27.3, `WindowManager` rejects bridged Space operations (`SLSBridged*Operation`) from binaries without a private Apple entitlement when SIP is enabled. When Paneru detects that macOS is rejecting these operations, it automatically disables `desktop_*` commands, the menu bar's Desktops section, and `[windows]` `desktop` placement rules for the session. Read-only Desktop queries (`paneru query desktops`), manual Space-switch tracking, and Paneru's virtual workspaces (`window_virtual_*`) continue to work normally without disabling SIP.
+
 - **Display-local 1-based numbering:** `1..N` counts ordinary Desktops on the active display.
 - **Directional stepping (`west` / `east`):** `desktop_focus_west` and `desktop_focus_east` step across all managed Spaces on the display (including native Fullscreen Spaces, matching `Ctrl+Left/Right` without slide animations), clamping at display edges.
 - **Multi-Desktop pinning & sticky windows:** Windows carrying macOS's sticky bit (`0x800`), pinned via `desktop_pin_*`, assigned via `desktop_assign_all`, or matched by `[windows]` `desktop = "all"` automatically float (`Unmanaged::Floating`) so single-Desktop tiling strips never fight over their geometry.
@@ -417,7 +420,7 @@ accessibility role/subrole.
 | `bundle_id` | String | Optional Bundle ID to match (e.g., `com.apple.Terminal`). |
 | `role` | String | Optional accessibility role to match exactly (e.g., `AXWindow`). A rule with `role` never matches a window that reports none. |
 | `subrole` | String | Optional accessibility subrole to match exactly (e.g., `AXStandardWindow`, `AXDialog`, `AXFloatingWindow`). A rule with `subrole` never matches a window that reports none. |
-| `floating` | Boolean | Force the window to be floating/unmanaged. |
+| `floating` | Boolean | Force the window to be floating/unmanaged. Without a rule, a window that macOS reports as not resizable floats. Set `floating = false` to tile it instead. |
 | `manage` | Boolean | Force Paneru to manage this app/window even if macOS reports the app as unobservable or the window has a non-standard role/subrole. |
 | `index` | Integer | Preferred position in the strip when spawned. |
 | `desktop` | Integer (`>= 1`) or `"all"` | Native macOS Desktop placement when spawned: sends the window to 1-based Desktop `N` on its display, or `"all"` to float and pin it across all current and future Desktops. |

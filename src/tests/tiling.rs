@@ -728,7 +728,7 @@ fn test_window_can_resize_to_two_display_widths_and_scroll() {
             command: Command::Window(Operation::SetWidth(2.0)),
         },
         Event::Swipe {
-            delta: 0.3,
+            delta: 0.08,
             fingers: 3,
             distance_cm: 0.0,
             elapsed_secs: None,
@@ -884,6 +884,68 @@ fn test_floating_window_does_not_hold_a_slot_in_the_strip() {
         .run(commands);
 }
 
+fn active_strip_window_ids(world: &mut World) -> Vec<i32> {
+    let columns = world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .expect("an active workspace")
+        .all_columns();
+    let mut windows = world.query::<&crate::manager::Window>();
+    columns
+        .into_iter()
+        .map(|entity| windows.get(world, entity).expect("a window").id())
+        .collect()
+}
+
+fn float_and_retile_middle_window(config: Config) {
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        }, // 0
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        }, // 1
+        Event::Command {
+            command: Command::Window(Operation::Manage),
+        }, // 2: float window 1
+        Event::Command {
+            command: Command::Window(Operation::Manage),
+        }, // 3: tile it again
+    ];
+
+    let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let before = order.clone();
+    let after = order;
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(3)
+        .on_iteration(1, move |world, _state| {
+            assert_focused!(world, 1);
+            *before.borrow_mut() = active_strip_window_ids(world);
+        })
+        .on_iteration(3, move |world, _state| {
+            assert_eq!(
+                active_strip_window_ids(world),
+                *after.borrow(),
+                "the re-tiled window must return to the slot it floated from"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_retiled_window_returns_to_its_slot() {
+    float_and_retile_middle_window(Config::default());
+}
+
+/// A rule's `index` places a new window, not one that left its slot to float.
+#[test]
+fn test_retiled_window_returns_to_its_slot_despite_an_insertion_rule() {
+    let mut params = WindowParams::new(".*", None);
+    params.index = Some(0);
+    float_and_retile_middle_window((MainOptions::default(), vec![params]).into());
+}
+
 #[test]
 fn test_unordered_window_releases_its_layout_space() {
     let mut harness = TestHarness::new().with_windows(3);
@@ -897,8 +959,8 @@ fn test_unordered_window_releases_its_layout_space() {
     // Window 1 disappears silently from the OS (unordered on WindowServer and dead in AX).
     harness.mock_state.os_vanish_window(1);
 
-    // Step past the 1-second periodic CLOSED_WINDOW_CHECK_FREQ timer.
-    harness.advance(Duration::from_millis(1100));
+    // Step past the 5-second periodic UNORDERED_WINDOW_SWEEP_FREQ timer.
+    harness.advance(Duration::from_millis(5200));
 
     let mut query = harness.app.world_mut().query::<&crate::manager::Window>();
     assert!(
@@ -2265,6 +2327,124 @@ floating = true
         .run(commands);
 }
 
+fn spawn_fixed_size_window(world: &mut World, state: &MockState, frame: IRect) {
+    let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+    state.update_window(1, |window| window.fixed_size = true);
+    world.trigger(SpawnWindowTrigger(vec![window]));
+}
+
+fn in_any_strip(world: &mut World, id: i32) -> bool {
+    let entity = find_window_entity(id, world);
+    let mut strips = world.query::<&LayoutStrip>();
+    strips.iter(world).any(|strip| strip.contains(entity))
+}
+
+/// A new window whose size macOS reports as not settable, such as a fixed-size
+/// dialog, floats at its own frame instead of being stretched into a column.
+#[test]
+fn test_new_non_resizable_window_floats() {
+    let frame = IRect::new(100, 100, 500, 400);
+    TestHarness::new()
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(0, move |world, state| {
+            spawn_fixed_size_window(world, &state, frame);
+        })
+        .on_iteration(1, move |world, _state| {
+            assert!(
+                !in_any_strip(world, 1),
+                "a non-resizable window must not take a column"
+            );
+            let entity = find_window_entity(1, world);
+            assert!(
+                matches!(
+                    world.entity(entity).get::<crate::ecs::Unmanaged>(),
+                    Some(crate::ecs::Unmanaged::Floating)
+                ),
+                "a non-resizable window must float"
+            );
+            assert_window_at!(world, 1, frame.min.x, frame.min.y);
+            assert_window_size!(world, 1, frame.width(), frame.height());
+            assert!(in_any_strip(world, 0), "the resizable window stays tiled");
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}
+
+/// A rule with `floating = false` tiles a non-resizable window.
+#[test]
+fn test_rule_tiles_a_non_resizable_window() {
+    let mut params = WindowParams::new("^Window 1$", None);
+    params.floating = Some(false);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(0, |world, state| {
+            spawn_fixed_size_window(world, &state, IRect::new(100, 100, 500, 400));
+        })
+        .on_iteration(1, |world, _state| {
+            let entity = find_window_entity(1, world);
+            assert!(
+                world
+                    .entity(entity)
+                    .get::<crate::ecs::Unmanaged>()
+                    .is_none()
+            );
+            assert!(in_any_strip(world, 1), "the rule keeps it tiled");
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}
+
+/// Native fullscreen temporarily makes `AXSize` non-settable on macOS;
+/// discovering a fullscreen window must not classify it as `Unmanaged::Floating`.
+#[test]
+fn test_native_fullscreen_window_reporting_fixed_size_does_not_float() {
+    TestHarness::new()
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(0, |world, state| {
+            let window = state.spawn_window(
+                TEST_PROCESS_ID,
+                TEST_WORKSPACE_ID,
+                1,
+                IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+            );
+            state.update_window(1, |window| {
+                window.fixed_size = true;
+                window.is_full_screen = true;
+            });
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(1, |world, _state| {
+            let entity = find_window_entity(1, world);
+            assert!(
+                world
+                    .entity(entity)
+                    .get::<crate::ecs::Unmanaged>()
+                    .is_none(),
+                "a native fullscreen window must not be floated when AXSize is unsettable"
+            );
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}
+
 /// Regression test: during startup (`Initializing`), `apply_window_defaults` and
 /// `apply_window_positions` must classify floating windows as `Unmanaged::Floating`
 /// *before* `finish_setup` populates the workspace strip and selects the initial
@@ -2863,6 +3043,50 @@ fn test_window_resize_lua_width_on_unfocused_window_cancels_pending_recovery() {
     let world = harness.world();
     assert_window_size!(world, 1, 400, 748);
     assert_window_at!(world, 1, placed_x, TEST_MENUBAR_HEIGHT);
+}
+
+#[test]
+fn test_settle_refused_resize_reconciles_bounds_after_strip_moves_without_recentering() {
+    let mut harness = focused_middle_window_with_min_width(400);
+    harness.run(vec![shrink()]);
+    harness.advance(Duration::from_millis(100));
+
+    // Shift the strip during the `AwaitResize` grace period so `destination_x != wait.x`.
+    let moved_x = {
+        let world = harness.world();
+        let entity = find_window_entity(1, world);
+        assert!(
+            world.get::<crate::ecs::AwaitResize>(entity).is_some(),
+            "test setup: window 1 should be awaiting delayed resize"
+        );
+        let mut strip_pos = world
+            .query_filtered::<&mut crate::ecs::Position, With<LayoutStrip>>()
+            .single_mut(world)
+            .expect("one strip");
+        strip_pos.0.x -= 60;
+        strip_pos.0.x + 400
+    };
+    harness.advance(Duration::from_millis(50));
+
+    // Slow app settles asynchronously to a narrower width without emitting `WindowResized`.
+    harness.mock_state.update_window(1, |window| {
+        window.min_width = 0;
+        window.frame.max.x = window.frame.min.x + 320;
+    });
+
+    // Advance past the 1-second `RESIZE_REFUSAL_TIMEOUT`.
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    let entity = find_window_entity(1, world);
+    assert!(world.get::<crate::ecs::AwaitResize>(entity).is_none());
+    assert_eq!(
+        world.get::<crate::ecs::Bounds>(entity).expect("bounds").0.x,
+        320
+    );
+    assert_window_size!(world, 1, 320, 748);
+    assert_window_at!(world, 1, moved_x, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, moved_x + 320, TEST_MENUBAR_HEIGHT);
 }
 
 #[test]

@@ -4,7 +4,7 @@
   inputs = {
     flake-parts.url = "github:hercules-ci/flake-parts/63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc";
     import-tree.url = "github:vic/import-tree/eb1b52eaecc57f7c136d07ae8a93e724dfecac46";
-    nixpkgs.url = "github:nixos/nixpkgs/39b5f66b5e5b20ccd09f8bb68dfb44126068fe94";
+    nixpkgs.url = "github:nixos/nixpkgs/0e38b80e89954d74990f056730ca713b6d95cdd6";
     crane.url = "github:ipetkov/crane/d998cece3aa3e1b6bbb405f361af53b7e3682406";
     nix-darwin = {
       url = "github:nix-darwin/nix-darwin/ae70586711ad0be3f5a17b542809c9bc190f207a";

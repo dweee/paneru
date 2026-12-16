@@ -104,6 +104,160 @@ fn assert_laptop_switched_to_second_row(world: &mut World) {
 }
 
 #[test]
+fn typing_a_letter_starts_a_search_with_it() {
+    let none = KeyModifiers {
+        shift: false,
+        command: false,
+        control: false,
+        option: false,
+    };
+    let shift = KeyModifiers {
+        shift: true,
+        ..none
+    };
+    let mut state: Option<Search> = None;
+    assert_eq!(overview_key(&mut state, 5, "G", shift), KeyAction::Query);
+    assert_eq!(overview_key(&mut state, 34, "i", none), KeyAction::Query);
+    let search = state.as_ref().expect("searching");
+    assert_eq!(search.query, "Gi");
+    assert_eq!(search.pick, SearchPick::Best, "jumps to the best match");
+
+    let mut state: Option<Search> = None;
+    assert_eq!(overview_key(&mut state, 18, "1", none), KeyAction::Query);
+    assert_eq!(state.as_ref().map(|s| s.query.as_str()), Some("1"));
+}
+
+#[test]
+fn overview_keys_search_edit_and_move() {
+    const NONE: KeyModifiers = KeyModifiers {
+        shift: false,
+        command: false,
+        control: false,
+        option: false,
+    };
+    const SHIFT: KeyModifiers = KeyModifiers {
+        shift: true,
+        ..NONE
+    };
+    const CMD: KeyModifiers = KeyModifiers {
+        command: true,
+        ..NONE
+    };
+    const CTRL: KeyModifiers = KeyModifiers {
+        control: true,
+        ..NONE
+    };
+    const OPT: KeyModifiers = KeyModifiers {
+        option: true,
+        ..NONE
+    };
+    let mut state: Option<Search> = None;
+    let key = |state: &mut Option<Search>, code, text, keys| overview_key(state, code, text, keys);
+    // Arrows move the selection, searching or not.
+    assert_eq!(
+        key(&mut state, 124, "\u{F703}", NONE),
+        KeyAction::Move(Direction::Right)
+    );
+    assert_eq!(
+        key(&mut state, 126, "\u{F700}", NONE),
+        KeyAction::Move(Direction::Up)
+    );
+    // Modified arrows don't move the selection.
+    assert_eq!(key(&mut state, 123, "\u{F702}", CMD), KeyAction::None);
+    assert_eq!(key(&mut state, 125, "\u{F701}", OPT), KeyAction::None);
+    assert_eq!(key(&mut state, 124, "\u{F703}", SHIFT), KeyAction::None);
+    // `/` starts an empty search; Tab, punctuation, shortcuts and
+    // Option's symbols do nothing until then.
+    assert_eq!(key(&mut state, 48, "\t", NONE), KeyAction::None);
+    assert_eq!(key(&mut state, 47, ".", NONE), KeyAction::None);
+    assert_eq!(key(&mut state, 0, "a", CMD), KeyAction::None);
+    assert_eq!(key(&mut state, 0, "å", OPT), KeyAction::None);
+    assert_eq!(key(&mut state, 44, "/", CMD), KeyAction::None);
+    assert!(state.is_none());
+    assert_eq!(key(&mut state, 44, "/", NONE), KeyAction::Query);
+    // Deleting from an empty query is a no-op (no unnecessary search refresh).
+    assert_eq!(key(&mut state, 51, "\u{7f}", NONE), KeyAction::None);
+    assert_eq!(key(&mut state, 51, "\u{7f}", CMD), KeyAction::None);
+    assert_eq!(key(&mut state, 51, "\u{7f}", OPT), KeyAction::None);
+    assert_eq!(key(&mut state, 0, "\u{17}", CTRL), KeyAction::None);
+    // Once searching, `/` is text (URLs have it).
+    for text in ["g", "h", "/"] {
+        assert_eq!(key(&mut state, 0, text, NONE), KeyAction::Query);
+    }
+    let query = |state: &Option<Search>| state.as_ref().unwrap().query.clone();
+    assert_eq!(query(&state), "gh/");
+    assert_eq!(
+        key(&mut state, 125, "\u{F701}", NONE),
+        KeyAction::Move(Direction::Down)
+    );
+    assert_eq!(
+        key(&mut state, 99, "\u{F704}", NONE),
+        KeyAction::None,
+        "F5 isn't text"
+    );
+    assert_eq!(
+        key(&mut state, 0, "a", CMD),
+        KeyAction::None,
+        "Cmd-A isn't text"
+    );
+    assert_eq!(
+        key(&mut state, 48, "\t", NONE),
+        KeyAction::Step { forward: true }
+    );
+    assert_eq!(
+        key(&mut state, 48, "\t", SHIFT),
+        KeyAction::Step { forward: false }
+    );
+    assert_eq!(key(&mut state, 48, "\t", CMD), KeyAction::None);
+    assert_eq!(key(&mut state, 48, "\t", CTRL), KeyAction::None);
+    assert_eq!(key(&mut state, 48, "\t", OPT), KeyAction::None);
+    assert_eq!(key(&mut state, 51, "\u{7f}", NONE), KeyAction::Query);
+    assert_eq!(query(&state), "gh");
+    assert_eq!(key(&mut state, 51, "\u{7f}", CMD), KeyAction::Query);
+    assert_eq!(query(&state), "", "Cmd-Backspace clears");
+
+    for text in ["brave", " ", "git", "-", "hub"] {
+        key(&mut state, 0, text, NONE);
+    }
+    assert_eq!(key(&mut state, 51, "\u{7f}", CTRL), KeyAction::Query);
+    assert_eq!(query(&state), "brave git-", "Control-Backspace: a word");
+    assert_eq!(key(&mut state, 51, "\u{7f}", OPT), KeyAction::Query);
+    assert_eq!(query(&state), "brave git", "Option-Backspace: the symbols");
+    // Layout-independent Control-W (keycode differs on non-QWERTY layouts).
+    assert_eq!(key(&mut state, 6, "\u{17}", CTRL), KeyAction::Query);
+    assert_eq!(query(&state), "brave ", "Control-W: a word");
+    assert_eq!(key(&mut state, 13, "\u{17}", CTRL), KeyAction::Query);
+    assert_eq!(query(&state), "", "and the space before the next one");
+}
+
+#[test]
+fn tab_steps_through_matches_and_wraps() {
+    let window = |n: u32| Match {
+        display: 0,
+        key: Entity::from_raw_u32(n).unwrap(),
+        window_id: n.cast_signed(),
+        virtual_index: Some(0),
+    };
+    let matches = [window(1), window(2), window(3)];
+    let key = |n: u32| Some(window(n).key);
+    assert_eq!(stepped(&matches, None, true), Some(window(1)));
+    assert_eq!(stepped(&matches, None, false), Some(window(3)));
+    assert_eq!(stepped(&matches, key(2), true), Some(window(3)));
+    assert_eq!(stepped(&matches, key(3), true), Some(window(1)), "wraps");
+    assert_eq!(
+        stepped(&matches, key(1), false),
+        Some(window(3)),
+        "wraps back"
+    );
+    assert_eq!(
+        stepped(&matches, key(9), true),
+        Some(window(1)),
+        "not a match"
+    );
+    assert_eq!(stepped(&[], key(1), true), None);
+}
+
+#[test]
 fn a_pan_on_a_display_without_focus_is_kept_after_closing() {
     let mut harness = TestHarness::new();
     harness.mock_state.add_display(
@@ -646,7 +800,7 @@ fn session_lifecycle_and_drop_own_overview_open_flag() {
         // While closing, scroll stays captured (`OVERVIEW_OPEN`), while Escape
         // and Return pass straight through to the newly focused app.
         phase = OverviewPhase::Closing;
-        sync_tap_flags(phase, session.0.as_ref());
+        sync_tap_flags(phase, session.active.as_ref());
         assert!(OVERVIEW_OPEN.load(Ordering::Relaxed));
         assert!(!crate::overview::OVERVIEW_ACCEPTS_KEYS.load(Ordering::Relaxed));
 
@@ -930,7 +1084,7 @@ floating = true
 }
 
 #[test]
-fn overview_focus_east_falls_back_from_lone_floating_window_to_active_strip() {
+fn overview_focus_commands_leave_a_lone_floating_window_focused() {
     use crate::commands::Direction;
 
     let mut harness = TestHarness::new()
@@ -945,9 +1099,14 @@ fn overview_focus_east_falls_back_from_lone_floating_window_to_active_strip() {
         tick(),
         // Iteration 1: float & focus window 200, open overview phase.
         tick(),
-        // Iteration 2: press `focus east` while lone floating window 200 is focused in overview.
+        // Iteration 2: press `focus east` while lone floating window 200 is focused in overview:
+        // the overview takes it for its selection, the real focus stays.
         Event::Command {
             command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        // Iteration 3: so is every other window command, `focus last` included.
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
         },
     ];
 
@@ -975,11 +1134,640 @@ fn overview_focus_east_falls_back_from_lone_floating_window_to_active_strip() {
             *world.resource_mut::<OverviewPhase>() = OverviewPhase::Open;
         })
         .on_iteration(2, |world, _| {
-            let focused = focused_ids(world);
-            assert!(
-                focused == [100] || focused == [101],
-                "focus east in overview must fall back from lone floater 200 to tiled strip, got {focused:?}"
+            assert_eq!(
+                focused_ids(world),
+                [200],
+                "focus east moves the overview's selection, not the real focus"
+            );
+        })
+        .on_iteration(3, |world, _| {
+            assert_eq!(
+                focused_ids(world),
+                [200],
+                "window commands are dropped while the overview is open"
             );
         })
         .run(commands);
+}
+
+#[test]
+fn a_picked_window_out_of_view_snaps_into_view() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use bevy::ecs::lifecycle::Add;
+    use bevy::ecs::observer::On;
+
+    let harness = TestHarness::new();
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    // Five 400pt columns on a 1024pt display: the last is out of view.
+    for i in 0..5 {
+        let origin = Origin::new(i * TEST_WINDOW_WIDTH, TEST_MENUBAR_HEIGHT);
+        harness.mock_state.spawn_window(
+            TEST_PROCESS_ID,
+            TEST_WORKSPACE_ID,
+            100 + i,
+            IRect::from_corners(origin, origin + size),
+        );
+    }
+    let x_of = |world: &mut World, id: i32| window_origin(world, id).expect("the window").x;
+    // Any window or strip starting an animation after the pick.
+    let animated = Arc::new(AtomicBool::new(false));
+    let spy = animated.clone();
+    let commands = vec![tick(); 2];
+    harness
+        .on_iteration(0, move |world, _| {
+            let x = x_of(world, 104);
+            assert!(
+                x + TEST_WINDOW_WIDTH > TEST_DISPLAY_WIDTH,
+                "out of view: {x}"
+            );
+            let spy = spy.clone();
+            world.add_observer(move |_: On<Add<RepositionMarker>>| {
+                spy.store(true, Ordering::Relaxed);
+            });
+            world
+                .run_system_once(|scene: Scene, windows: Windows, mut commands: Commands| {
+                    let entries = gather(&scene, None);
+                    let entry = &entries[0];
+                    let row = entry
+                        .layout
+                        .strips
+                        .iter()
+                        .position(|strip| strip.active)
+                        .expect("a shown row");
+                    let key = entry.layout.strips[row]
+                        .windows
+                        .iter()
+                        .find(|w| w.window_id == 104)
+                        .map(|w| w.key)
+                        .expect("window 104 has a card");
+                    let pick = Pick {
+                        display: 0,
+                        virtual_index: Some(entry.layout.strips[row].virtual_index),
+                        focus: Some(key),
+                    };
+                    // As `select_hit` does it.
+                    write_back(
+                        &entries,
+                        &scene.strips,
+                        &windows,
+                        &mut commands,
+                        Some(&pick),
+                    );
+                    commands.focus_entity(key, true);
+                })
+                .expect("commit runs");
+        })
+        .on_iteration(1, move |world, _| {
+            let x = x_of(world, 104);
+            assert!(
+                (0..=TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH).contains(&x),
+                "in view: {x}"
+            );
+            assert!(
+                !animated.load(Ordering::Relaxed),
+                "got there at once, not by an animation"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn window_commands_wait_for_the_overview_to_start_closing() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::commands::{Direction as Compass, ResizeDirection};
+
+    type Frames = Vec<(i32, bevy::math::IVec2, bevy::math::IVec2)>;
+    let frames = |world: &mut World| -> Frames {
+        let mut windows = world.query::<(&Window, &Position, &Bounds)>();
+        let mut frames: Frames = windows
+            .iter(world)
+            .map(|(window, position, bounds)| (window.id(), position.0, bounds.0))
+            .collect();
+        frames.sort_unstable_by_key(|frame| frame.0);
+        frames
+    };
+    let window = |op| Event::Command {
+        command: Command::Window(op),
+    };
+    let commands = vec![
+        tick(),
+        window(Operation::Center),
+        window(Operation::Resize(ResizeDirection::Grow)),
+        window(Operation::Swap(Compass::West)),
+        window(Operation::Focus(Compass::West)),
+        tick(),
+        window(Operation::Resize(ResizeDirection::Grow)),
+    ];
+    let before = Arc::new(Mutex::new(None));
+    let (record, check) = (before.clone(), before);
+    let closing = Arc::new(Mutex::new(Vec::new()));
+    let (record_closing, check_closing) = (closing.clone(), closing);
+    TestHarness::new()
+        .with_windows(3)
+        .on_iteration(0, move |world, _| {
+            *record.lock().unwrap() = Some((frames(world), focused_ids(world)));
+            // Open as far as the command handlers can tell (the harness
+            // has no overview panel to show).
+            world.insert_resource(OverviewPhase::Open);
+        })
+        .on_iteration(4, move |world, _| {
+            let before = check.lock().unwrap().clone().expect("recorded");
+            assert_eq!(
+                (frames(world), focused_ids(world)),
+                before,
+                "nothing behind the open overview moved"
+            );
+            world.insert_resource(OverviewPhase::Closing);
+        })
+        .on_iteration(5, move |world, _| {
+            *record_closing.lock().unwrap() = frames(world);
+        })
+        .on_iteration(6, move |world, _| {
+            let closing = check_closing.lock().unwrap().clone();
+            assert_ne!(frames(world), closing, "resize works while closing");
+        })
+        .run(commands);
+}
+
+#[test]
+fn mouse_display_commands_respect_overview_keyboard_ownership() {
+    let move_mouse = || Event::Command {
+        command: Command::Mouse(MouseMove::ToDisplay(EXT_DISPLAY_ID)),
+    };
+    dual_display_row_harness()
+        .on_iteration(0, |world, _| {
+            world.insert_resource(OverviewPhase::Open);
+        })
+        .on_iteration(1, |world, state| {
+            assert!(!focused_ids(world).contains(&200));
+            assert!(state.cursor_position().y >= 0);
+            world.insert_resource(OverviewSession {
+                active: Some(ActiveSession {
+                    displays: Vec::new(),
+                    motion: Motion::Scrub(prebuilt()),
+                    committed: false,
+                    search: None,
+                    selection: None,
+                    reveal_on_open: false,
+                }),
+                relinquished_input: false,
+            });
+            world.insert_resource(OverviewPhase::Scrubbing);
+        })
+        .on_iteration(2, |world, state| {
+            assert_eq!(focused_ids(world), [200]);
+            assert!(state.cursor_position().y < 0);
+        })
+        .run(vec![tick(), move_mouse(), move_mouse()]);
+}
+
+#[test]
+fn a_picked_window_with_auto_center_centres_without_manual_offset() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use bevy::ecs::lifecycle::Add;
+    use bevy::ecs::observer::On;
+
+    let config = Config::try_from("[options]\nauto_center = true\n").expect("config");
+    let harness = TestHarness::new().with_config(config);
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    for i in 0..5 {
+        let origin = Origin::new(i * TEST_WINDOW_WIDTH, TEST_MENUBAR_HEIGHT);
+        harness.mock_state.spawn_window(
+            TEST_PROCESS_ID,
+            TEST_WORKSPACE_ID,
+            100 + i,
+            IRect::from_corners(origin, origin + size),
+        );
+    }
+    let x_of = |world: &mut World, id: i32| window_origin(world, id).expect("the window").x;
+    let animated = Arc::new(AtomicBool::new(false));
+    let spy = animated.clone();
+    harness
+        .on_iteration(0, move |world, _| {
+            let spy = spy.clone();
+            world.add_observer(move |_: On<Add<RepositionMarker>>| {
+                spy.store(true, Ordering::Relaxed);
+            });
+            world
+                .run_system_once(|scene: Scene, windows: Windows, mut commands: Commands| {
+                    let entries = gather(&scene, None);
+                    let entry = &entries[0];
+                    let row = entry
+                        .layout
+                        .strips
+                        .iter()
+                        .position(|strip| strip.active)
+                        .expect("a shown row");
+                    let key = entry.layout.strips[row]
+                        .windows
+                        .iter()
+                        .find(|w| w.window_id == 104)
+                        .map(|w| w.key)
+                        .expect("window 104 has a card");
+                    let pick = Pick {
+                        display: 0,
+                        virtual_index: Some(entry.layout.strips[row].virtual_index),
+                        focus: Some(key),
+                    };
+                    write_back(
+                        &entries,
+                        &scene.strips,
+                        &windows,
+                        &mut commands,
+                        Some(&pick),
+                    );
+                    commands.focus_entity(key, true);
+                })
+                .expect("commit runs");
+        })
+        .on_iteration(1, move |world, _| {
+            let expected_x = (TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH) / 2;
+            assert_eq!(x_of(world, 104), expected_x, "centred on display");
+            assert!(
+                !animated.load(Ordering::Relaxed),
+                "snapped to centre without animation"
+            );
+            let mut manual = world.query::<&ManualStripOffset>();
+            assert_eq!(
+                manual.iter(world).count(),
+                0,
+                "unpanned pick must not leave ManualStripOffset suppressing auto_center"
+            );
+        })
+        .run(vec![tick(); 2]);
+}
+
+#[test]
+fn same_frame_close_suppresses_window_commands_until_next_frame() {
+    use crate::commands::Direction as Compass;
+
+    let commands = vec![
+        tick(),
+        // Iteration 1: overview relinquishes input in this frame while Focus(East)
+        // is also queued; WindowCommands must stay suppressed for the rest of the frame.
+        Event::Command {
+            command: Command::Window(Operation::Focus(Compass::East)),
+        },
+        // Iteration 2: `Last` cleared `relinquished_input`, so Focus(East) runs
+        // normally while `OverviewPhase::Closing`.
+        Event::Command {
+            command: Command::Window(Operation::Focus(Compass::East)),
+        },
+    ];
+    let focused_at_0 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (record, check) = (focused_at_0.clone(), focused_at_0);
+    let mut harness = TestHarness::new().with_windows(3);
+    register_overview(&mut harness.app);
+    harness
+        .on_iteration(0, move |world, _| {
+            let initial = focused_ids(world);
+            assert_eq!(initial, [0]);
+            *record.lock().unwrap() = initial;
+            // Simulate `overview_handler` transitioning Open -> Closing in `OverviewInput`.
+            world.insert_resource(OverviewPhase::Closing);
+            world.insert_resource(OverviewSession {
+                active: None,
+                relinquished_input: true,
+            });
+        })
+        .on_iteration(1, move |world, _| {
+            assert_eq!(
+                focused_ids(world),
+                *check.lock().unwrap(),
+                "Focus(East) must not double-dispatch in the same frame overview closed"
+            );
+            assert!(
+                !world.resource::<OverviewSession>().relinquished_input,
+                "Last must clear relinquished_input after the closing frame"
+            );
+        })
+        .on_iteration(2, move |world, _| {
+            assert_eq!(
+                focused_ids(world),
+                [1],
+                "focus command succeeds on the following closing frame"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn retain_live_search_labels_keeps_surviving_entries_and_drops_closed_ones() {
+    let e1 = Entity::from_raw_u32(1).unwrap();
+    let e2 = Entity::from_raw_u32(2).unwrap();
+    let layout = layout_display(
+        (1600.0, 1000.0),
+        &[StripInput {
+            virtual_index: 0,
+            active: true,
+            windows: vec![WindowInput {
+                key: e1,
+                window_id: 10,
+                layout_frame: Rect::new(0.0, 0.0, 800.0, 900.0),
+                real_frame: None,
+                focused: true,
+            }],
+        }],
+        &[FloatingInput {
+            key: e2,
+            window_id: 20,
+            frame: Rect::new(100.0, 100.0, 400.0, 300.0),
+            focused: false,
+        }],
+        1.0,
+        &Metrics::default(),
+    );
+    let displays = vec![DisplayEntry {
+        display_id: 1,
+        cg_bounds: Rect::new(0.0, 0.0, 1600.0, 1000.0),
+        layout,
+        strips: Vec::new(),
+        origins: Vec::new(),
+        parked: bevy::math::IVec2::ZERO,
+        rejected_floating: Arc::default(),
+    }];
+    let mut search = Search::default();
+    search.labels.insert(
+        10,
+        SearchLabel {
+            title: "".into(),
+            app: "HungApp".into(),
+        },
+    );
+    search.labels.insert(
+        20,
+        SearchLabel {
+            title: "Float".into(),
+            app: "FloatApp".into(),
+        },
+    );
+    search.labels.insert(
+        99,
+        SearchLabel {
+            title: "Closed".into(),
+            app: "Gone".into(),
+        },
+    );
+    retain_live_search_labels(&mut search, &displays);
+    assert!(search.labels.contains_key(&10));
+    assert!(search.labels.contains_key(&20));
+    assert!(!search.labels.contains_key(&99));
+}
+
+#[test]
+fn floating_fallback_prefers_floating_displays_active_row() {
+    let e = |n| Entity::from_raw_u32(n).unwrap();
+    let win = |n: u32, x: f64| WindowInput {
+        key: e(n),
+        window_id: n.cast_signed(),
+        layout_frame: Rect::new(x, 0.0, 600.0, 800.0),
+        real_frame: None,
+        focused: false,
+    };
+    let entry = |display_id: u32, x_off: f64, strips: Vec<StripInput<Entity>>| DisplayEntry {
+        display_id,
+        cg_bounds: Rect::new(x_off, 0.0, 1600.0, 1000.0),
+        layout: layout_display((1600.0, 1000.0), &strips, &[], 1.0, &Metrics::default()),
+        strips: Vec::new(),
+        origins: Vec::new(),
+        parked: bevy::math::IVec2::ZERO,
+        rejected_floating: Arc::default(),
+    };
+    let displays = vec![
+        entry(
+            1,
+            0.0,
+            vec![StripInput {
+                virtual_index: 0,
+                active: true,
+                windows: vec![win(1, 0.0)],
+            }],
+        ),
+        entry(
+            2,
+            1600.0,
+            vec![
+                StripInput {
+                    virtual_index: 0,
+                    active: false,
+                    windows: vec![win(2, 0.0)],
+                },
+                StripInput {
+                    virtual_index: 1,
+                    active: true,
+                    windows: vec![win(3, 0.0)],
+                },
+            ],
+        ),
+    ];
+    let picked = fallback_tiled_selection(
+        &displays,
+        Some(1),
+        OverviewMove::Step(Direction::Right),
+        |_| true,
+    )
+    .expect("a tiled window");
+    assert_eq!(picked.display, 1);
+    assert_eq!(picked.window_id, 3);
+    assert_eq!(picked.virtual_index, Some(1));
+
+    // Virtual First / Last from a floating window land on the first / last row of that display.
+    let top_row = fallback_tiled_selection(&displays, Some(1), OverviewMove::StripFirst, |_| true)
+        .expect("first row");
+    assert_eq!(top_row.display, 1);
+    assert_eq!(top_row.window_id, 2);
+    assert_eq!(top_row.virtual_index, Some(0));
+
+    let bottom_row =
+        fallback_tiled_selection(&displays, Some(1), OverviewMove::StripLast, |_| true)
+            .expect("last row");
+    assert_eq!(bottom_row.display, 1);
+    assert_eq!(bottom_row.window_id, 3);
+    assert_eq!(bottom_row.virtual_index, Some(1));
+}
+
+#[test]
+fn keyboard_centering_is_preview_only_on_toggle_close_and_clean_on_return() {
+    let harness = TestHarness::new();
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    // Five 400pt columns on a 1024pt display: column 0 is at x=0, column 4 is off-screen right.
+    for i in 0..5 {
+        let origin = Origin::new(i * TEST_WINDOW_WIDTH, TEST_MENUBAR_HEIGHT);
+        harness.mock_state.spawn_window(
+            TEST_PROCESS_ID,
+            TEST_WORKSPACE_ID,
+            100 + i,
+            IRect::from_corners(origin, origin + size),
+        );
+    }
+    let x_of = |world: &mut World, id: i32| window_origin(world, id).expect("the window").x;
+    harness
+        .on_iteration(0, move |world, _| {
+            let initial_x = x_of(world, 100);
+            world
+                .run_system_once(|scene: Scene, windows: Windows, mut commands: Commands| {
+                    let mut entries = gather(&scene, None);
+                    let row = entries[0]
+                        .layout
+                        .strips
+                        .iter()
+                        .position(|strip| strip.active)
+                        .expect("shown row");
+                    let key_last = entries[0].layout.strips[row]
+                        .windows
+                        .iter()
+                        .find(|w| w.window_id == 104)
+                        .map(|w| w.key)
+                        .expect("window 104");
+                    // Keyboard selection visually centres window 104, leaving committed pan 0.
+                    assert!(entries[0].layout.center_window(&key_last));
+                    assert_eq!(entries[0].layout.strips[row].pan, 0.0);
+                    assert!(entries[0].layout.strips[row].view_pan.is_some());
+
+                    // Toggle-close (`pick: None`) must NOT write back keyboard preview pan.
+                    let result = write_back(&entries, &scene.strips, &windows, &mut commands, None);
+                    assert!(!result.wrote, "toggle-close ignores keyboard preview pan");
+                    assert!(!result.focused);
+                })
+                .expect("toggle-close check runs");
+            assert_eq!(x_of(world, 100), initial_x);
+        })
+        .on_iteration(1, move |world, _| {
+            assert_eq!(
+                focused_ids(world),
+                [100],
+                "toggle-close kept original focus"
+            );
+            // Now simulate pressing Return on keyboard-centred window 104.
+            world
+                .run_system_once(|scene: Scene, windows: Windows, mut commands: Commands| {
+                    let mut entries = gather(&scene, None);
+                    let row = entries[0]
+                        .layout
+                        .strips
+                        .iter()
+                        .position(|strip| strip.active)
+                        .expect("shown row");
+                    let key_last = entries[0].layout.strips[row]
+                        .windows
+                        .iter()
+                        .find(|w| w.window_id == 104)
+                        .map(|w| w.key)
+                        .expect("window 104");
+                    assert!(entries[0].layout.center_window(&key_last));
+                    let pick = Pick {
+                        display: 0,
+                        virtual_index: Some(entries[0].layout.strips[row].virtual_index),
+                        focus: Some(key_last),
+                    };
+                    write_back(
+                        &entries,
+                        &scene.strips,
+                        &windows,
+                        &mut commands,
+                        Some(&pick),
+                    );
+                    commands.focus_entity(key_last, true);
+                })
+                .expect("accept check runs");
+        })
+        .on_iteration(2, move |world, _| {
+            assert_eq!(focused_ids(world), [104], "Return focused window 104");
+            // With auto_center off, window 104 lands flush against the right edge of the display,
+            // and no spurious ManualStripOffset is attached.
+            assert_eq!(x_of(world, 104), TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH);
+            let mut manual = world.query::<&ManualStripOffset>();
+            assert_eq!(
+                manual.iter(world).count(),
+                0,
+                "keyboard centering + Return must not attach ManualStripOffset"
+            );
+        })
+        .run(vec![tick(); 3]);
+}
+
+#[test]
+fn keyboard_row_jump_is_preview_only_on_toggle_close() {
+    use crate::commands::Direction as Compass;
+
+    let commands = vec![
+        tick(),
+        // Put window 100 onto row 1 while keeping focus on row 0 (window 101).
+        Event::Command {
+            command: Command::Window(Operation::VirtualMove(Compass::South, MoveFocus::Stay)),
+        },
+        tick(),
+        tick(),
+    ];
+    dual_display_row_harness()
+        .on_iteration(2, |world, _| {
+            world
+                .run_system_once(|scene: Scene, windows: Windows, mut commands: Commands| {
+                    let mut entries = gather(&scene, None);
+                    let laptop = entries
+                        .iter_mut()
+                        .find(|entry| entry.cg_bounds.y >= 0.0)
+                        .expect("laptop display");
+                    assert_eq!(middle_row(&laptop.layout), Some(0));
+                    let row1_key = laptop.layout.strips[1].windows[0].key;
+                    assert!(laptop.layout.center_window(&row1_key));
+                    assert_eq!(shown_middle_row(&laptop.layout), Some(1));
+                    assert_eq!(
+                        middle_row(&laptop.layout),
+                        Some(0),
+                        "committed scroll stays on row 0"
+                    );
+
+                    let result = write_back(&entries, &scene.strips, &windows, &mut commands, None);
+                    assert!(
+                        !result.wrote && !result.focused,
+                        "toggle-close ignores keyboard preview row scroll"
+                    );
+                })
+                .expect("row jump toggle-close runs");
+        })
+        .on_iteration(3, |world, _| {
+            let rows = laptop_rows(world);
+            let selected: Vec<u32> = rows.iter().filter(|r| r.2).map(|r| r.0).collect();
+            assert_eq!(selected, [0], "laptop stays on virtual row 0: {rows:?}");
+        })
+        .run(commands);
+}
+
+#[test]
+fn first_and_last_commands_route_as_overview_selection_moves() {
+    use crate::commands::Direction as Compass;
+
+    for op in [
+        Operation::Focus(Compass::First),
+        Operation::Focus(Compass::Last),
+        Operation::Virtual(Compass::First),
+        Operation::Virtual(Compass::Last),
+    ] {
+        assert!(
+            Event::Command {
+                command: Command::Window(op.clone()),
+            }
+            .moves_overview_selection(),
+            "{op:?} must route to overview selection"
+        );
+    }
+    for op in [
+        Operation::Focus(Compass::Nth(0)),
+        Operation::Virtual(Compass::Nth(0)),
+        Operation::VirtualNumber(0),
+    ] {
+        assert!(
+            !Event::Command {
+                command: Command::Window(op.clone()),
+            }
+            .moves_overview_selection(),
+            "{op:?} must not route to overview selection"
+        );
+    }
 }

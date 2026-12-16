@@ -4,9 +4,8 @@
 //!
 //! The real windows are only touched through the regular paths: selecting
 //! a window focuses it, and focusing a window in a hidden row already
-//! activates that row (see `focus::virtual_strip_activated`). While the
-//! overview is open, hotkeys keep driving the real layout and the overview
-//! follows it (`overview_follow_layout`).
+//! activates that row (see `focus::virtual_strip_activated`). Directional
+//! hotkeys move the overview's selection while it owns keyboard input.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -20,8 +19,8 @@ use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::on_message;
+use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemSet};
 use bevy::ecs::system::{Commands, Local, NonSend, NonSendMut, Query, Res, ResMut, SystemParam};
 use objc2_core_foundation::CGPoint;
 use tracing::debug;
@@ -37,16 +36,19 @@ use crate::ecs::{
     MissionControlActive, Position, PreUpdateSet, RepositionMarker, Scrolling,
     SelectedVirtualMarker, SpawnCommandsExt as _, Unmanaged,
 };
-use crate::events::{Event, OverviewEvent};
+use crate::events::{Event, KeyModifiers, OverviewEvent};
 use crate::manager::WindowManager;
-use crate::manager::{Display, Window};
+use crate::manager::{Application, Display, Window};
+use crate::overview::search;
 use crate::overview::view::{
-    CardLabel, DisplayScene, OverviewManager, WindowServerInfo, window_server_info,
+    CardLabel, CardMatch, DisplayScene, OverviewManager, SearchView, WindowServerInfo,
+    window_server_info,
 };
 use crate::overview::{
-    DisplayLayout, FloatingInput, Hit, Metrics, OVERVIEW_ACCEPTS_KEYS, OVERVIEW_OPEN, Rect,
-    SPRING_RESPONSE, Spring, StripInput, WindowInput, hit_test, layout_display, middle_row,
-    reanchor, release_opens, rubber_band, same_geometry,
+    Direction, DisplayLayout, FloatingInput, Hit, Metrics, OVERVIEW_ACCEPTS_KEYS, OVERVIEW_OPEN,
+    OverviewMove, Rect, SPRING_RESPONSE, Spring, StripInput, WindowInput, hit_test, layout_display,
+    middle_row, navigate_across_displays, overview_move, reanchor, release_opens, rubber_band,
+    same_geometry, shown_middle_row,
 };
 use crate::screen_capture;
 
@@ -147,6 +149,68 @@ struct ActiveSession {
     /// The close has written what the overview showed back to the ECS: no
     /// reopening into the stale layout, the next open builds afresh.
     committed: bool,
+    /// The window search (`/`), while it is on.
+    search: Option<Search>,
+    /// The window the keyboard selection is on (ringed; Return focuses it).
+    /// `None` until an arrow key, Tab or the search moves it: then the
+    /// focused window carries the ring.
+    selection: Option<Match>,
+    reveal_on_open: bool,
+}
+
+/// The window search: typed with the overview open, it dims every window
+/// that doesn't match; Tab steps through the matches best first.
+#[derive(Default)]
+struct Search {
+    query: String,
+    /// Best first; ties keep the overview's order (display, row, column).
+    matches: Vec<Match>,
+    /// Where the selection goes on the next refresh.
+    pick: SearchPick,
+    /// Cache failed title reads too, so typing never retries AX for each key.
+    labels: HashMap<i32, SearchLabel>,
+}
+
+struct SearchLabel {
+    title: Arc<str>,
+    app: Arc<str>,
+}
+
+/// Where a search refresh puts the selection.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum SearchPick {
+    /// The focused window (search just started, or the query is empty):
+    /// already in view, so nothing scrolls.
+    #[default]
+    Focused,
+    /// The best match (the query changed).
+    Best,
+    /// Where it is, if that still matches (the layout changed).
+    Keep,
+}
+
+/// A window in the overview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Match {
+    display: usize,
+    key: Entity,
+    window_id: i32,
+    /// The window's row; `None` on the floating shelf.
+    virtual_index: Option<u32>,
+}
+
+/// What a key press in the overview does; see [`overview_key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAction {
+    None,
+    /// The query changed (or the search started).
+    Query,
+    /// Tab: the next (or previous) match by score.
+    Step {
+        forward: bool,
+    },
+    /// An arrow: the window that way on screen.
+    Move(Direction),
 }
 
 impl ActiveSession {
@@ -164,20 +228,32 @@ impl ActiveSession {
     }
 }
 
-/// Synchronizes the lock-free event-tap flags ([`OVERVIEW_OPEN`] for trackpad
-/// scroll capture and [`OVERVIEW_ACCEPTS_KEYS`] for bare `Escape` / `Return`
-/// interception) with the current [`OverviewPhase`] and session motion.
-fn sync_tap_flags(phase: OverviewPhase, session: Option<&ActiveSession>) {
-    let open = phase.is_active();
-    let accepts_keys = match phase {
+/// Whether the overview has taken keyboard input from the real windows.
+fn accepts_keys(phase: OverviewPhase, session: Option<&ActiveSession>) -> bool {
+    match phase {
         OverviewPhase::Opening | OverviewPhase::Open => true,
         OverviewPhase::Scrubbing => session.is_some_and(|active| {
             !matches!(&active.motion, Motion::Scrub(scrub) if scrub.prebuilt_down_travel.is_some())
         }),
         OverviewPhase::Closed | OverviewPhase::Closing => false,
-    };
-    OVERVIEW_OPEN.store(open, Ordering::Relaxed);
-    OVERVIEW_ACCEPTS_KEYS.store(accepts_keys, Ordering::Relaxed);
+    }
+}
+
+/// Mirrors the current phase and session motion into the event tap.
+fn sync_tap_flags(phase: OverviewPhase, session: Option<&ActiveSession>) {
+    OVERVIEW_OPEN.store(phase.is_active(), Ordering::Relaxed);
+    OVERVIEW_ACCEPTS_KEYS.store(accepts_keys(phase, session), Ordering::Relaxed);
+}
+
+fn sync_keyboard_ownership(
+    phase: OverviewPhase,
+    session: Option<&ActiveSession>,
+    manager: &mut OverviewManager,
+) {
+    let accepts = accepts_keys(phase, session);
+    OVERVIEW_OPEN.store(phase.is_active(), Ordering::Relaxed);
+    OVERVIEW_ACCEPTS_KEYS.store(accepts, Ordering::Relaxed);
+    manager.set_wants_key(accepts);
 }
 
 /// Session state for an active overview, kept separate from [`OverviewPhase`]
@@ -185,7 +261,40 @@ fn sync_tap_flags(phase: OverviewPhase, session: Option<&ActiveSession>) {
 /// while `activate` / `close` / `Drop` own [`OVERVIEW_OPEN`] and
 /// [`OVERVIEW_ACCEPTS_KEYS`] synchronization.
 #[derive(Resource, Default)]
-struct OverviewSession(Option<ActiveSession>);
+struct OverviewSession {
+    active: Option<ActiveSession>,
+    /// Set when `overview_handler` relinquishes keyboard ownership midway
+    /// through a frame so `WindowCommands` and `mouse_to_next_display` running
+    /// `.after(OverviewInput)` in the same frame do not double-dispatch events
+    /// that arrived before the close trigger. Cleared in `Last`.
+    relinquished_input: bool,
+}
+
+/// Reads ownership from the current ECS session, including touch-down prebuilds.
+#[derive(SystemParam)]
+pub(crate) struct OverviewKeyboard<'w> {
+    phase: Option<Res<'w, OverviewPhase>>,
+    session: Option<Res<'w, OverviewSession>>,
+}
+
+impl OverviewKeyboard<'_> {
+    pub(crate) fn owns_input(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.relinquished_input)
+            || self.phase.as_ref().is_some_and(|phase| {
+                accepts_keys(
+                    **phase,
+                    self.session
+                        .as_ref()
+                        .and_then(|session| session.active.as_ref()),
+                )
+            })
+    }
+}
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct OverviewInput;
 
 impl OverviewSession {
     fn activate(
@@ -197,10 +306,13 @@ impl OverviewSession {
     ) -> &mut ActiveSession {
         debug_assert!(next_phase.is_active());
         *phase = next_phase;
-        let active = self.0.insert(ActiveSession {
+        let active = self.active.insert(ActiveSession {
             displays,
             motion,
             committed: false,
+            search: None,
+            selection: None,
+            reveal_on_open: false,
         });
         sync_tap_flags(*phase, Some(active));
         active
@@ -209,7 +321,7 @@ impl OverviewSession {
     fn close(&mut self, phase: &mut OverviewPhase) -> Option<ActiveSession> {
         *phase = OverviewPhase::Closed;
         sync_tap_flags(*phase, None);
-        self.0.take()
+        self.active.take()
     }
 }
 
@@ -226,6 +338,10 @@ pub fn overview_inactive(phase: Option<Res<OverviewPhase>>) -> bool {
     phase.is_none_or(|phase| !phase.is_active())
 }
 
+fn clear_relinquished_input(mut session: ResMut<OverviewSession>) {
+    session.relinquished_input = false;
+}
+
 pub fn register_overview(app: &mut App) {
     app.add_message::<OverviewEvent>()
         .init_resource::<OverviewPhase>()
@@ -233,12 +349,21 @@ pub fn register_overview(app: &mut App) {
         .add_systems(
             PreUpdate,
             overview_handler
+                .in_set(OverviewInput)
                 .in_set(PreUpdateSet::Dispatch)
+                .after(super::triggers::invalidate_window_title)
                 .run_if(on_message::<OverviewEvent>),
         )
         .add_systems(Update, overview_tick.run_if(overview_tick_needed))
         // After every layout system has written this frame's targets.
-        .add_systems(Last, configure_overview_follow(overview_follow_layout));
+        .add_systems(
+            Last,
+            (
+                configure_overview_follow(overview_follow_layout),
+                clear_relinquished_input
+                    .run_if(|session: Res<OverviewSession>| session.relinquished_input),
+            ),
+        );
 }
 
 fn configure_overview_follow<M>(
@@ -268,7 +393,7 @@ fn overview_tick(
         return;
     };
     if *phase == OverviewPhase::Scrubbing
-        && let Some(active) = session.0.as_mut()
+        && let Some(active) = session.active.as_mut()
         && matches!(&active.motion, Motion::Scrub(scrub) if scrub.timed_out(Instant::now()))
     {
         debug!("overview: scrub went quiet, releasing");
@@ -321,6 +446,9 @@ struct Scene<'w, 's> {
     strips: StripQuery<'w, 's>,
     scrolling: Query<'w, 's, (Entity, &'static Scrolling)>,
     windows: WindowQuery<'w, 's>,
+    /// A window's app (its parent entity), for the search.
+    owners: Query<'w, 's, &'static ChildOf, With<Window>>,
+    apps: Query<'w, 's, &'static Application>,
     config: Res<'w, Config>,
     window_manager: Res<'w, WindowManager>,
     mission_control: Option<Res<'w, MissionControlActive>>,
@@ -340,8 +468,9 @@ fn overview_handler(
         messages.clear();
         return;
     };
+    let owned_before = accepts_keys(*phase, session.active.as_ref());
     for OverviewEvent(event) in messages.read() {
-        match event {
+        match &event {
             Event::Command {
                 command: Command::Overview,
             } => match *phase {
@@ -363,14 +492,14 @@ fn overview_handler(
                     }
                 }
                 OverviewPhase::Closing => {
-                    if let Some(active) = session.0.as_mut()
+                    if let Some(active) = session.active.as_mut()
                         && !active.committed
                     {
                         settle(&mut phase, active, &mut manager, 1.0, 0.0);
                     }
                 }
                 OverviewPhase::Open | OverviewPhase::Opening | OverviewPhase::Scrubbing => {
-                    if let Some(active) = session.0.as_mut() {
+                    if let Some(active) = session.active.as_mut() {
                         close(
                             &mut phase,
                             active,
@@ -409,7 +538,7 @@ fn overview_handler(
                         }),
                     );
                 } else {
-                    let Some(active) = session.0.as_mut() else {
+                    let Some(active) = session.active.as_mut() else {
                         continue;
                     };
                     if active.committed {
@@ -430,19 +559,18 @@ fn overview_handler(
                         });
                     }
                 }
-                let Some(active) = session.0.as_mut() else {
+                let Some(active) = session.active.as_mut() else {
                     continue;
                 };
+                if *delta < 0.0 {
+                    dismiss_search(active, &mut manager);
+                }
                 let Motion::Scrub(scrub) = &mut active.motion else {
                     continue;
                 };
                 match scrub.downward_cancel(*delta) {
                     Some(true) => {
                         debug!("overview: swipe went down from closed, cancelling");
-                        // The panel may already have taken key focus.
-                        if let Some((_, entity)) = windows.focused() {
-                            commands.focus_entity(entity, true);
-                        }
                         finish_close(&mut phase, &mut session, &mut manager);
                         continue;
                     }
@@ -486,7 +614,7 @@ fn overview_handler(
             }
 
             Event::OverviewSwipeEnd if *phase == OverviewPhase::Scrubbing => {
-                if let Some(active) = session.0.as_mut() {
+                if let Some(active) = session.active.as_mut() {
                     release(
                         &mut phase,
                         active,
@@ -501,7 +629,7 @@ fn overview_handler(
             Event::OverviewClick { point }
                 if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening) =>
             {
-                if let Some(active) = session.0.as_mut() {
+                if let Some(active) = session.active.as_mut() {
                     select(
                         &mut phase,
                         active,
@@ -517,8 +645,112 @@ fn overview_handler(
             Event::OverviewScroll { point, dx, dy }
                 if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening) =>
             {
-                if let Some(active) = session.0.as_mut() {
+                if let Some(active) = session.active.as_mut() {
+                    active.reveal_on_open = false;
                     scroll(active, &mut manager, *point, *dx, *dy);
+                }
+            }
+
+            Event::OverviewDismiss
+                if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening)
+                    && session
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.search.is_some()) =>
+            {
+                if let Some(active) = session.active.as_mut() {
+                    dismiss_search(active, &mut manager);
+                }
+            }
+
+            Event::WindowTitleChanged { window_id } => {
+                if let Some(search) = session
+                    .active
+                    .as_mut()
+                    .and_then(|active| active.search.as_mut())
+                {
+                    search.labels.remove(window_id);
+                }
+            }
+
+            Event::OverviewAccept
+                if session.active.as_ref().is_some_and(|active| {
+                    active.selection.is_some() || active.search.is_some()
+                }) =>
+            {
+                let Some(active) = session.active.as_mut() else {
+                    continue;
+                };
+                // Searching with nothing matching: nothing to go to.
+                let Some(pick) = active.selection else {
+                    continue;
+                };
+                if active.committed
+                    || !matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening)
+                {
+                    continue;
+                }
+                let hit = match pick.virtual_index {
+                    Some(virtual_index) => Hit::Window {
+                        key: pick.key,
+                        virtual_index,
+                    },
+                    None => Hit::Floating { key: pick.key },
+                };
+                select_hit(
+                    &mut phase,
+                    active,
+                    &mut manager,
+                    Some((pick.display, hit)),
+                    &scene.strips,
+                    &windows,
+                    &mut commands,
+                );
+            }
+
+            Event::Command {
+                command: Command::Window(op),
+            } if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening)
+                && overview_move(op).is_some() =>
+            {
+                // The focus commands move the selection while open; the
+                // usual handlers drop every window command meanwhile (see
+                // `commands::WindowCommands`).
+                if let Some(active) = session.active.as_mut()
+                    && !active.committed
+                    && let Some(movement) = overview_move(op)
+                {
+                    let focused = windows.focused().map(|(_, entity)| entity);
+                    let from = active.selection.map(|m| m.key).or(focused);
+                    move_selection(active, &mut manager, from, movement);
+                }
+            }
+
+            Event::OverviewKey {
+                code,
+                text,
+                modifiers,
+            } if matches!(*phase, OverviewPhase::Open | OverviewPhase::Opening) => {
+                let Some(active) = session.active.as_mut().filter(|active| !active.committed)
+                else {
+                    continue;
+                };
+                match overview_key(&mut active.search, *code, text, *modifiers) {
+                    KeyAction::None => {}
+                    KeyAction::Query => refresh_search(active, &mut manager, &scene),
+                    KeyAction::Step { forward } => {
+                        let next = active.search.as_ref().and_then(|search| {
+                            stepped(&search.matches, active.selection.map(|m| m.key), forward)
+                        });
+                        if next.is_some() {
+                            set_selection(active, &mut manager, next, true);
+                        }
+                    }
+                    KeyAction::Move(direction) => {
+                        let focused = windows.focused().map(|(_, entity)| entity);
+                        let from = active.selection.map(|m| m.key).or(focused);
+                        move_selection(active, &mut manager, from, OverviewMove::Step(direction));
+                    }
                 }
             }
 
@@ -528,11 +760,10 @@ fn overview_handler(
                     OverviewPhase::Open | OverviewPhase::Opening | OverviewPhase::Scrubbing
                 ) =>
             {
-                // The panel took key focus; hand it back.
-                if let Some((_, entity)) = windows.focused() {
-                    commands.focus_entity(entity, true);
+                if accepts_keys(*phase, session.active.as_ref()) {
+                    restore_key_focus(&windows, &mut commands);
                 }
-                if let Some(active) = session.0.as_mut() {
+                if let Some(active) = session.active.as_mut() {
                     restore_rests(&active.displays, &mut manager);
                     settle(&mut phase, active, &mut manager, 0.0, 0.0);
                 }
@@ -544,7 +775,7 @@ fn overview_handler(
                     OverviewPhase::Open | OverviewPhase::Opening | OverviewPhase::Scrubbing
                 ) =>
             {
-                if let Some(active) = session.0.as_mut()
+                if let Some(active) = session.active.as_mut()
                     && !active.committed
                 {
                     close(
@@ -560,7 +791,7 @@ fn overview_handler(
             }
 
             Event::OverviewTransitionDone { generation } => {
-                if let Some(active) = session.0.as_mut()
+                if let Some(active) = session.active.as_mut()
                     && matches!(active.motion, Motion::Spring { generation: g, .. } if g == *generation)
                 {
                     match *phase {
@@ -570,6 +801,11 @@ fn overview_handler(
                         OverviewPhase::Opening => {
                             *phase = OverviewPhase::Open;
                             active.motion = Motion::Settled;
+                            if std::mem::take(&mut active.reveal_on_open)
+                                && let Some(selection) = active.selection
+                            {
+                                reveal_window(&mut active.displays, &mut manager, selection);
+                            }
                         }
                         _ => {}
                     }
@@ -583,7 +819,10 @@ fn overview_handler(
 
             _ => {}
         }
-        sync_tap_flags(*phase, session.0.as_ref());
+        sync_keyboard_ownership(*phase, session.active.as_ref(), &mut manager);
+    }
+    if owned_before && !accepts_keys(*phase, session.active.as_ref()) {
+        session.relinquished_input = true;
     }
 }
 
@@ -609,6 +848,14 @@ fn finish_close(
     }
 }
 
+/// Hands macOS key focus back to the currently focused window when closing the
+/// overview without focusing a different one.
+fn restore_key_focus(windows: &Windows, commands: &mut Commands) {
+    if let Some((_, entity)) = windows.focused() {
+        commands.focus_entity(entity, true);
+    }
+}
+
 /// Ends a scrub: open or close depending on where and how fast it was let go.
 fn release(
     phase: &mut OverviewPhase,
@@ -625,13 +872,14 @@ fn release(
     let prebuilt = scrub.prebuilt_down_travel.is_some();
     scrub.last_sample = None;
     if prebuilt {
-        // Lifted without ever moving up: nothing was looked at, so
-        // nothing to commit.
+        // Lifted without ever moving up: never took key focus, nothing to commit.
         settle(phase, active, manager, 0.0, 0.0);
     } else if release_opens(p, v) {
         settle(phase, active, manager, 1.0, v);
     } else {
-        commit(active, manager, strips, windows, commands, None);
+        if !commit(active, manager, strips, windows, commands, None) {
+            restore_key_focus(windows, commands);
+        }
         settle(phase, active, manager, 0.0, v);
     }
 }
@@ -647,12 +895,15 @@ fn close(
     commands: &mut Commands,
     pick: Option<Pick>,
 ) {
-    commit(active, manager, strips, windows, commands, pick);
+    if !commit(active, manager, strips, windows, commands, pick) {
+        restore_key_focus(windows, commands);
+    }
     settle(phase, active, manager, 0.0, 0.0);
 }
 
-/// The row a display closes into, and the window to bring into view there.
-type Anchor = (u32, Option<Entity>);
+/// The row a display closes into, the window to bring into view there, and
+/// whether that window was explicitly picked (allows `auto_center`).
+type Anchor = (u32, Option<Entity>, bool);
 
 /// A card or row the user clicked to close into.
 struct Pick {
@@ -663,14 +914,23 @@ struct Pick {
     focus: Option<Entity>,
 }
 
+struct WriteBack {
+    anchors: Vec<Option<Anchor>>,
+    wrote: bool,
+    focused: bool,
+}
+
 /// What you see is what you get: every strip the user panned is left where
 /// it shows, on every display, and the close animation lands there.
 ///
 /// The shown row's strip moves at once (the panel covers the real windows
-/// while they get there), marked as placed by hand so paneru's reshuffle
-/// keeps it; a hidden row's remembered origin moves, for when it is shown
-/// again. When the pan took the focused window out of view, focus moves to
-/// the window nearest the middle, so paneru has nothing to scroll back for.
+/// while they get there), marked as placed by hand when manually panned so
+/// paneru's reshuffle keeps it; a hidden row's remembered origin moves, for
+/// when it is shown again. When the pan took the focused window out of view,
+/// focus moves to the window nearest the middle, so paneru has nothing to
+/// scroll back for.
+///
+/// Returns whether `write_back` already issued a `focus_entity` command.
 fn commit(
     active: &mut ActiveSession,
     manager: &mut OverviewManager,
@@ -678,15 +938,16 @@ fn commit(
     windows: &Windows,
     commands: &mut Commands,
     pick: Option<Pick>,
-) {
-    let (anchors, wrote) = write_back(&active.displays, strips, windows, commands, pick.as_ref());
-    active.committed = wrote || pick.is_some();
-    for (entry, anchor) in active.displays.iter_mut().zip(anchors) {
-        if let Some((virtual_index, focus)) = anchor {
-            reanchor(&mut entry.layout, virtual_index, focus.as_ref());
+) -> bool {
+    let result = write_back(&active.displays, strips, windows, commands, pick.as_ref());
+    active.committed = result.wrote || pick.is_some();
+    for (entry, anchor) in active.displays.iter_mut().zip(result.anchors) {
+        if let Some((virtual_index, focus, picked)) = anchor {
+            reanchor(&mut entry.layout, virtual_index, focus.as_ref(), picked);
         }
     }
     restore_rests(&active.displays, manager);
+    result.focused
 }
 
 /// The ECS half of [`commit`]: shows on each display the row the user left
@@ -699,15 +960,21 @@ fn write_back(
     windows: &Windows,
     commands: &mut Commands,
     pick: Option<&Pick>,
-) -> (Vec<Option<Anchor>>, bool) {
+) -> WriteBack {
     let focused = windows.focused().map(|(_, entity)| entity);
     displays.iter().enumerate().fold(
-        (Vec::with_capacity(displays.len()), false),
-        |(mut anchors, wrote), (index, entry)| {
-            let (anchor, row_wrote) =
+        WriteBack {
+            anchors: Vec::with_capacity(displays.len()),
+            wrote: false,
+            focused: false,
+        },
+        |mut acc, (index, entry)| {
+            let (anchor, row_wrote, row_focused) =
                 write_back_display(index, entry, focused, pick, strips, windows, commands);
-            anchors.push(anchor);
-            (anchors, wrote || row_wrote)
+            acc.anchors.push(anchor);
+            acc.wrote |= row_wrote;
+            acc.focused |= row_focused;
+            acc
         },
     )
 }
@@ -720,23 +987,30 @@ fn write_back_display(
     strips: &StripQuery,
     windows: &Windows,
     commands: &mut Commands,
-) -> (Option<Anchor>, bool) {
+) -> (Option<Anchor>, bool, bool) {
     let picked = pick.filter(|pick| pick.display == index);
     let (shown, target) = close_rows(&entry.layout, picked);
-    let panned = keep_pans(entry, index, strips, windows, commands);
+    let explicit_row = picked.and_then(|pick| pick.virtual_index).is_some();
+    let picked_row = explicit_row.then_some(target).flatten();
+    // A picked window out of view (or off-centre under `auto_center`): the
+    // strip goes straight to where the cards land, rather than paneru
+    // animating a scroll once the focus arrives.
+    let expose = picked
+        .and_then(|pick| Some((target?, pick.focus?)))
+        .map(|(row, key)| (row, entry.layout.focus_shift_points(row, &key)));
+    let panned = keep_pans(entry, index, strips, windows, commands, expose, picked_row);
     let Some(target) = target else {
-        return (None, panned);
+        return (None, panned, false);
     };
     let virtual_index = entry.layout.strips[target].virtual_index;
     let holds_focus = holds_focus(entry, shown, strips);
     let picked_focus = picked.and_then(|pick| pick.focus);
-    let explicit_row = picked.and_then(|pick| pick.virtual_index).is_some();
-    let (focus, switched) = if !explicit_row
+    let (focus, switched, issued_focus) = if !explicit_row
         && Some(target) != shown
         && let (Some(old), Some(&new)) = (shown, entry.strips.get(target))
     {
         debug!("overview: display {index} closes into row {virtual_index}");
-        let focus = if holds_focus && pick.is_none() {
+        let (focus, issued) = if holds_focus && pick.is_none() {
             // paneru's own switch hides the old row and restores
             // the new one; focus goes to what is in the middle.
             if let Ok(mut strip) = commands.get_entity(new) {
@@ -746,7 +1020,7 @@ fn write_back_display(
             if let Some(key) = middle {
                 commands.focus_entity(key, true);
             }
-            middle
+            (middle, middle.is_some())
         } else {
             if holds_focus && picked.is_some() {
                 // Picked a floating shelf card on this display after
@@ -773,9 +1047,9 @@ fn write_back_display(
                     commands,
                 );
             }
-            picked_focus
+            (picked_focus, false)
         };
-        (focus, true)
+        (focus, true, issued)
     } else if picked.is_none()
         && pick.is_none()
         && let Some(focus_entity) = focused
@@ -783,11 +1057,15 @@ fn write_back_display(
     {
         debug!("overview: focused window panned out of view, focusing {key}");
         commands.focus_entity(key, true);
-        (Some(key), true)
+        (Some(key), true, true)
     } else {
-        (picked_focus, false)
+        (picked_focus, false, false)
     };
-    (Some((virtual_index, focus)), panned || switched)
+    (
+        Some((virtual_index, focus, explicit_row)),
+        panned || switched,
+        issued_focus,
+    )
 }
 
 /// The row a display shows now, and the one it closes into: the picked
@@ -843,7 +1121,7 @@ fn preview_close(
                     None
                 };
                 let virtual_index = layout.strips[target].virtual_index;
-                reanchor(&mut layout, virtual_index, focus.as_ref());
+                reanchor(&mut layout, virtual_index, focus.as_ref(), false);
             }
             layout
         })
@@ -859,13 +1137,16 @@ fn restore_rests(displays: &[DisplayEntry], manager: &mut OverviewManager) {
 }
 
 /// Writes each panned row of a display back: the shown row's strip moves,
-/// a hidden row's remembered origin does. Returns whether any row was.
+/// a hidden row's remembered origin does. `expose` adds a further shift, in
+/// points, to one row. Returns whether any row was written.
 fn keep_pans(
     entry: &DisplayEntry,
     index: usize,
     strips: &StripQuery,
     windows: &Windows,
     commands: &mut Commands,
+    expose: Option<(usize, f64)>,
+    picked_row: Option<usize>,
 ) -> bool {
     entry
         .layout
@@ -873,23 +1154,43 @@ fn keep_pans(
         .iter()
         .enumerate()
         .filter_map(|(row, strip)| {
+            let pan_dx = entry
+                .layout
+                .committed_pan_points(row, picked_row == Some(row));
+            let extra = expose
+                .filter(|(at, _)| *at == row)
+                .map_or(0.0, |(_, dx)| dx);
             #[allow(clippy::cast_possible_truncation, reason = "on-screen points")]
-            let dx = entry.layout.pan_points(row).round() as i32;
+            let user_panned = pan_dx.round() as i32 != 0;
+            #[allow(clippy::cast_possible_truncation, reason = "on-screen points")]
+            let dx = (pan_dx + extra).round() as i32;
             (dx != 0)
-                .then(|| Some((strip, *entry.strips.get(row)?, *entry.origins.get(row)?, dx)))
+                .then(|| {
+                    Some((
+                        strip,
+                        *entry.strips.get(row)?,
+                        *entry.origins.get(row)?,
+                        dx,
+                        user_panned,
+                    ))
+                })
                 .flatten()
         })
-        .fold(false, |_, (strip, entity, base_origin, dx)| {
+        .fold(false, |_, (strip, entity, base_origin, dx, user_panned)| {
             let origin = base_origin + bevy::math::IVec2::new(dx, 0);
             debug!(
                 "overview: keeping row {} of display {index} panned by {dx} at {origin}",
                 strip.virtual_index
             );
             if strip.active {
-                let signature = strips
-                    .get(entity)
-                    .ok()
-                    .map(|strip| strip_signature(strip.1, windows));
+                let signature = user_panned
+                    .then(|| {
+                        strips
+                            .get(entity)
+                            .ok()
+                            .map(|strip| strip_signature(strip.1, windows))
+                    })
+                    .flatten();
                 if let Ok(mut strip_cmds) = commands.get_entity(entity) {
                     // Remove Scrolling before writing Position so `scroll_stopped`
                     // cannot overwrite overview's committed pan with a bound edge.
@@ -897,6 +1198,8 @@ fn keep_pans(
                     strip_cmds.try_insert(Position(origin));
                     if let Some(signature) = signature {
                         strip_cmds.try_insert(ManualStripOffset { signature });
+                    } else {
+                        strip_cmds.try_remove::<ManualStripOffset>();
                     }
                 }
                 spawn_snap_strip_guard(entity, commands);
@@ -984,6 +1287,10 @@ fn settle(
     target: f64,
     scrub_velocity: f64,
 ) {
+    if target < 0.5 {
+        dismiss_search(active, manager);
+        active.reveal_on_open = false;
+    }
     let (from, current_velocity) = active.current_progress_and_velocity();
     let velocity = if matches!(active.motion, Motion::Scrub(_)) {
         scrub_velocity
@@ -1004,7 +1311,7 @@ fn settle(
     } else {
         OverviewPhase::Closing
     };
-    sync_tap_flags(*phase, Some(active));
+    sync_keyboard_ownership(*phase, Some(active), manager);
 }
 
 /// Trackpad scroll inside the open overview: mostly-horizontal motion pans
@@ -1056,6 +1363,19 @@ fn select(
             let (x, y) = (point.x - entry.cg_bounds.x, point.y - entry.cg_bounds.y);
             (index, hit_test(&entry.layout, x, y))
         });
+    select_hit(phase, active, manager, hit, strips, windows, commands);
+}
+
+/// Closes into `hit`: focuses the window, or shows the row.
+fn select_hit(
+    phase: &mut OverviewPhase,
+    active: &mut ActiveSession,
+    manager: &mut OverviewManager,
+    hit: Option<(usize, Hit<Entity>)>,
+    strips: &StripQuery,
+    windows: &Windows,
+    commands: &mut Commands,
+) {
     let pick = match &hit {
         Some((display, Hit::Window { key, virtual_index })) => Some(Pick {
             display: *display,
@@ -1075,15 +1395,17 @@ fn select(
         _ => None,
     };
     // Pans first: a row shown by the click starts from its panned origin.
-    commit(active, manager, strips, windows, commands, pick);
+    let mut focused_any = commit(active, manager, strips, windows, commands, pick);
     match hit {
         Some((_, Hit::Window { key, virtual_index })) => {
             debug!("overview: selected window {key} on row {virtual_index}");
             commands.focus_entity(key, true);
+            focused_any = true;
         }
         Some((_, Hit::Floating { key })) => {
             debug!("overview: selected floating window {key}");
             commands.focus_entity(key, true);
+            focused_any = true;
         }
         Some((display, Hit::Strip { virtual_index })) => {
             let strip = active.displays.get(display).and_then(|entry| {
@@ -1101,6 +1423,9 @@ fn select(
             }
         }
         _ => {}
+    }
+    if !focused_any {
+        restore_key_focus(windows, commands);
     }
     settle(phase, active, manager, 0.0, 0.0);
 }
@@ -1157,16 +1482,14 @@ fn overview_follow_needed(
     }
 }
 
-/// While open, re-snapshots the layout whenever paneru changed it (a hotkey
-/// scrolled a strip, switched rows, moved focus, or closed a window) and
-/// springs the cards to their new places, so the overview never shows stale
-/// positions.
+/// Springs the cards to their new positions when the underlying layout or
+/// focus changes while the overview is open.
 fn overview_follow_layout(
     mut session: ResMut<OverviewSession>,
     manager: Option<NonSendMut<OverviewManager>>,
     scene: Scene,
 ) {
-    let (Some(mut manager), Some(active)) = (manager, session.0.as_mut()) else {
+    let (Some(mut manager), Some(active)) = (manager, session.active.as_mut()) else {
         return;
     };
     let mut entries = gather_following(&scene, &active.displays);
@@ -1182,6 +1505,19 @@ fn overview_follow_layout(
     // strip's own scrolling, which the new layout already reflects.
     for (new, old) in entries.iter_mut().zip(&active.displays) {
         new.layout.scroll_by(old.layout.scroll);
+        if let Some(view_scroll) = old.layout.view_scroll {
+            let (min, max) = new.layout.scroll_range();
+            new.layout.view_scroll = Some(view_scroll.clamp(min, max));
+        }
+    }
+    if let Some(selection) = active.selection
+        && let Some(found) = locate(&entries, selection.key)
+        && active.displays.get(selection.display).is_some_and(|old| {
+            old.layout.view_scroll.is_some()
+                || old.layout.strips.iter().any(|s| s.view_pan.is_some())
+        })
+    {
+        entries[found.display].layout.center_window(&found.key);
     }
     let layouts: Vec<_> = entries.iter().map(|e| &e.layout).collect();
     let spring = Spring::new(0.0, 1.0, 0.0, SPRING_RESPONSE);
@@ -1191,6 +1527,449 @@ fn overview_follow_layout(
         build_scenes(&mut manager, &scene, &entries, &info, 1.0);
     }
     active.displays = entries;
+    if let Some(search) = active.search.as_mut() {
+        retain_live_search_labels(search, &active.displays);
+    }
+    // Windows may have come, gone or moved: find the selection again (or
+    // drop it), and match again.
+    if let Some(selection) = active.selection {
+        let found = locate(&active.displays, selection.key);
+        if found != Some(selection) {
+            set_selection(active, &mut manager, found, false);
+        }
+    }
+    refresh_search(active, &mut manager, &scene);
+}
+
+/// Drops labels of windows that are no longer in the overview while keeping
+/// cached entries (including failed AX title reads) for surviving windows.
+fn retain_live_search_labels(search: &mut Search, displays: &[DisplayEntry]) {
+    let live: HashSet<i32> = displays
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .layout
+                .strips
+                .iter()
+                .flat_map(|strip| &strip.windows)
+                .chain(&entry.layout.floating)
+                .map(|window| window.window_id)
+        })
+        .collect();
+    search.labels.retain(|id, _| live.contains(id));
+}
+
+/// What a key does, editing the query in place.
+///
+/// The arrow keys move the selection to the window that way on screen,
+/// searching or not. With the search on (`/`), Tab and Shift-Tab step
+/// through the matches by score, and editing follows macOS text fields:
+/// Backspace deletes a character, Option- or Control-Backspace (and
+/// Control-W) the word before it, Command-Backspace everything.
+fn overview_key(
+    search: &mut Option<Search>,
+    code: u16,
+    text: &str,
+    keys: KeyModifiers,
+) -> KeyAction {
+    const TAB: u16 = 48;
+    const BACKSPACE: u16 = 51;
+    const LEFT: u16 = 123;
+    const RIGHT: u16 = 124;
+    const DOWN: u16 = 125;
+    const UP: u16 = 126;
+    let arrow = match code {
+        LEFT => Some(Direction::Left),
+        RIGHT => Some(Direction::Right),
+        DOWN => Some(Direction::Down),
+        UP => Some(Direction::Up),
+        _ => None,
+    };
+    if let Some(direction) = arrow {
+        return if keys.any() {
+            KeyAction::None
+        } else {
+            KeyAction::Move(direction)
+        };
+    }
+    let Some(search) = search.as_mut() else {
+        if keys.command || keys.control {
+            return KeyAction::None;
+        }
+        if text == "/" {
+            *search = Some(Search::default());
+            return KeyAction::Query;
+        }
+        // Typing a name starts a search with it. Only letters and digits:
+        // punctuation and Option's symbols aren't how a name starts.
+        if !keys.option && !text.is_empty() && text.chars().all(char::is_alphanumeric) {
+            *search = Some(Search {
+                query: text.to_owned(),
+                pick: SearchPick::Best,
+                ..Search::default()
+            });
+            return KeyAction::Query;
+        }
+        return KeyAction::None;
+    };
+    let before_len = search.query.len();
+    match code {
+        TAB if !keys.command && !keys.control && !keys.option => {
+            return KeyAction::Step {
+                forward: !keys.shift,
+            };
+        }
+        TAB => return KeyAction::None,
+        BACKSPACE if keys.command => search.query.clear(),
+        BACKSPACE if keys.option || keys.control => delete_word(&mut search.query),
+        BACKSPACE => _ = search.query.pop(),
+        // Control-W arrives as ASCII ETB (`\u{17}`) regardless of keyboard layout.
+        _ if keys.control && !keys.command && !keys.option && text == "\u{17}" => {
+            delete_word(&mut search.query);
+        }
+        _ if keys.command || keys.control => return KeyAction::None,
+        _ => {
+            // Function keys come as private-use characters, Escape and the
+            // like as control characters: only real text goes in.
+            let typed = !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c));
+            if !typed {
+                return KeyAction::None;
+            }
+            search.query.push_str(text);
+        }
+    }
+    if search.query.len() == before_len {
+        return KeyAction::None;
+    }
+    search.pick = SearchPick::Best;
+    KeyAction::Query
+}
+
+/// The match after (or before) `current` in `matches`, wrapping around;
+/// the first (or last) when `current` isn't one.
+fn stepped(matches: &[Match], current: Option<Entity>, forward: bool) -> Option<Match> {
+    let n = matches.len();
+    if n == 0 {
+        return None;
+    }
+    let at = current.and_then(|key| matches.iter().position(|m| m.key == key));
+    let next = match (at, forward) {
+        (Some(i), true) => (i + 1) % n,
+        (Some(i), false) => (i + n - 1) % n,
+        (None, true) => 0,
+        (None, false) => n - 1,
+    };
+    matches.get(next).copied()
+}
+
+/// Where `key`'s card is in the overview (a row, or the floating shelf).
+fn locate(displays: &[DisplayEntry], key: Entity) -> Option<Match> {
+    displays.iter().enumerate().find_map(|(display, entry)| {
+        let rows = entry
+            .layout
+            .strips
+            .iter()
+            .map(|strip| (Some(strip.virtual_index), &strip.windows));
+        let shelf = std::iter::once((None, &entry.layout.floating));
+        rows.chain(shelf).find_map(|(virtual_index, placements)| {
+            let window = placements.iter().find(|w| w.key == key)?;
+            Some(Match {
+                display,
+                key,
+                window_id: window.window_id,
+                virtual_index,
+            })
+        })
+    })
+}
+
+/// Puts the keyboard selection on `selection` (`None`: back to the focused
+/// window's ring) and, with `reveal`, smoothly centres it in the overview.
+fn set_selection(
+    active: &mut ActiveSession,
+    manager: &mut OverviewManager,
+    selection: Option<Match>,
+    reveal: bool,
+) {
+    let moved = selection.map(|m| m.key) != active.selection.map(|m| m.key);
+    active.selection = selection;
+    manager.set_selection(selection.map(|m| m.window_id));
+    if !moved && !reveal {
+        return;
+    }
+    if !reveal {
+        active.reveal_on_open = false;
+        return;
+    }
+    // The offset update applies the fully open geometry. Wait until the
+    // opening spring lands so keyboard navigation won't snap the panels.
+    active.reveal_on_open = selection.is_some() && !matches!(active.motion, Motion::Settled);
+    if !active.reveal_on_open
+        && let Some(selection) = selection
+    {
+        reveal_window(&mut active.displays, manager, selection);
+    }
+}
+
+fn dismiss_search(active: &mut ActiveSession, manager: &mut OverviewManager) {
+    if active.search.take().is_some() {
+        manager.set_search(None);
+    }
+}
+
+/// First allowed tiled window to start keyboard navigation on when focus or
+/// selection isn't currently on a tiled row (e.g. a floating window): prefers
+/// `preferred_display`'s active/middle row (or first/last row for strip jumps)
+/// before falling back to other rows and displays.
+fn fallback_tiled_selection(
+    displays: &[DisplayEntry],
+    preferred_display: Option<usize>,
+    movement: OverviewMove,
+    allowed: impl Fn(&Entity) -> bool,
+) -> Option<Match> {
+    let display_order = preferred_display
+        .into_iter()
+        .chain((0..displays.len()).filter(|&i| Some(i) != preferred_display));
+    for display in display_order {
+        let Some(entry) = displays.get(display) else {
+            continue;
+        };
+        let row_count = entry.layout.strips.len();
+        let row_order: Vec<usize> = match movement {
+            OverviewMove::StripFirst => (0..row_count).collect(),
+            OverviewMove::StripLast => (0..row_count).rev().collect(),
+            _ => {
+                let active_row = shown_middle_row(&entry.layout)
+                    .or_else(|| entry.layout.strips.iter().position(|strip| strip.active));
+                active_row
+                    .into_iter()
+                    .chain((0..row_count).filter(|&r| Some(r) != active_row))
+                    .collect()
+            }
+        };
+        let pick_last = movement == OverviewMove::RowLast;
+        for row in row_order {
+            let strip = &entry.layout.strips[row];
+            let window = strip
+                .windows
+                .iter()
+                .filter(|w| allowed(&w.key))
+                .min_by(|a, b| {
+                    let (ax, ay) = a.overview.centre();
+                    let (bx, by) = b.overview.centre();
+                    let x_cmp = if pick_last {
+                        bx.total_cmp(&ax)
+                    } else {
+                        ax.total_cmp(&bx)
+                    };
+                    x_cmp.then_with(|| ay.total_cmp(&by))
+                });
+            if let Some(window) = window {
+                return Some(Match {
+                    display,
+                    key: window.key,
+                    window_id: window.window_id,
+                    virtual_index: Some(strip.virtual_index),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Moves the keyboard selection from `from` (the selection, else the focused
+/// window) according to `movement`, skipping windows the search doesn't match.
+///
+/// Cardinal steps cross to an adjacent display at the edge; `RowFirst`/`RowLast`
+/// and `StripFirst`/`StripLast` stay on the current display. From a floating
+/// shelf window, navigation enters the tiled rows of that display.
+fn move_selection(
+    active: &mut ActiveSession,
+    manager: &mut OverviewManager,
+    from: Option<Entity>,
+    movement: OverviewMove,
+) {
+    let matched: Option<HashSet<Entity>> = active
+        .search
+        .as_ref()
+        .filter(|search| !search.query.is_empty())
+        .map(|search| search.matches.iter().map(|m| m.key).collect());
+    let allowed = |key: &Entity| matched.as_ref().is_none_or(|set| set.contains(key));
+    let located = from.and_then(|key| locate(&active.displays, key));
+    let Some(from) = located.filter(|from| from.virtual_index.is_some()) else {
+        let first = fallback_tiled_selection(
+            &active.displays,
+            located.map(|m| m.display),
+            movement,
+            allowed,
+        );
+        set_selection(active, manager, first, true);
+        return;
+    };
+    let layouts: Vec<_> = active
+        .displays
+        .iter()
+        .map(|entry| (entry.cg_bounds, &entry.layout))
+        .collect();
+    let Some((display, row, key)) =
+        navigate_across_displays(&layouts, from.display, &from.key, movement, allowed)
+    else {
+        // At an outer edge: the selection stays, but shows (it may have been
+        // the focused window's ring until now).
+        set_selection(active, manager, Some(from), false);
+        return;
+    };
+    let strip = &active.displays[display].layout.strips[row];
+    let window_id = strip
+        .windows
+        .iter()
+        .find(|w| w.key == key)
+        .map_or(0, |w| w.window_id);
+    let next = Match {
+        display,
+        key,
+        window_id,
+        virtual_index: Some(strip.virtual_index),
+    };
+    set_selection(active, manager, Some(next), true);
+}
+
+/// Deletes the word before the end of `query`, and the spaces after it:
+/// a run of letters and digits, or else a run of other symbols.
+fn delete_word(query: &mut String) {
+    let trimmed = query.trim_end().len();
+    query.truncate(trimmed);
+    let alphanumeric = query.chars().next_back().is_some_and(char::is_alphanumeric);
+    while let Some(c) = query.chars().next_back() {
+        if c.is_whitespace() || c.is_alphanumeric() != alphanumeric {
+            break;
+        }
+        query.pop();
+    }
+}
+
+/// Name of the app that owns `window`; empty when it has none.
+fn app_name(scene: &Scene, window: Entity) -> String {
+    scene
+        .owners
+        .get(window)
+        .ok()
+        .and_then(|owner| scene.apps.get(owner.parent()).ok())
+        .map(|app| app.name().to_owned())
+        .unwrap_or_default()
+}
+
+/// Matches the query against every window the overview shows, shows the
+/// result, and moves the selection as [`Search::pick`] says.
+fn refresh_search(active: &mut ActiveSession, manager: &mut OverviewManager, scene: &Scene) {
+    let previous = active.selection.map(|m| m.key);
+    let Some(search) = active.search.as_mut() else {
+        return;
+    };
+    let compiled = search::Query::parse(&search.query);
+    let mut focused = None;
+    let mut scored = Vec::new();
+    for (display, entry) in active.displays.iter().enumerate() {
+        let rows = entry
+            .layout
+            .strips
+            .iter()
+            .map(|strip| (Some(strip.virtual_index), &strip.windows));
+        // The floating shelf belongs to no workspace.
+        let shelf = std::iter::once((None, &entry.layout.floating));
+        for (virtual_index, placements) in rows.chain(shelf) {
+            let workspace = virtual_index
+                .map(|index| {
+                    format!(
+                        "Workspace {}",
+                        crate::menubar::virtual_workspace_label(index)
+                    )
+                })
+                .unwrap_or_default();
+            for window in placements {
+                let Ok((_, win, _, _, _, is_focused, _)) = scene.windows.get(window.key) else {
+                    continue;
+                };
+                if is_focused {
+                    focused = Some(window.key);
+                }
+                let label = search
+                    .labels
+                    .entry(window.window_id)
+                    .or_insert_with(|| SearchLabel {
+                        title: win.title().unwrap_or_default().into(),
+                        app: app_name(scene, window.key).into(),
+                    });
+                let fields = [&*label.title, &*label.app, workspace.as_str()];
+                if let Some(found) = compiled.find(&fields) {
+                    let at = Match {
+                        display,
+                        key: window.key,
+                        window_id: window.window_id,
+                        virtual_index,
+                    };
+                    let mut hits = found.hits.into_iter();
+                    let label = CardMatch {
+                        title_hits: hits.next().unwrap_or_default(),
+                        app_hits: hits.next().unwrap_or_default(),
+                        title: label.title.clone(),
+                        app: label.app.clone(),
+                    };
+                    scored.push((found.score, at, label));
+                }
+            }
+        }
+    }
+    // Stable: equal scores keep the overview's order.
+    scored.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
+    let mut labels = HashMap::new();
+    search.matches = scored
+        .into_iter()
+        .map(|(_, at, label)| {
+            labels.insert(at.window_id, label);
+            at
+        })
+        .collect();
+    let find = |key: Option<Entity>| {
+        key.and_then(|key| search.matches.iter().find(|m| m.key == key).copied())
+    };
+    let pick = if search.query.is_empty() && search.pick == SearchPick::Best {
+        SearchPick::Focused
+    } else {
+        search.pick
+    };
+    search.pick = SearchPick::Keep;
+    let (selection, reveal) = match pick {
+        // Already in view (or wherever the selection was): no scrolling.
+        SearchPick::Focused => (find(previous).or(find(focused)), false),
+        SearchPick::Best => (search.matches.first().copied(), true),
+        SearchPick::Keep => (find(previous).or(search.matches.first().copied()), false),
+    };
+    manager.set_search(Some(SearchView {
+        query: search.query.clone(),
+        // Every card names its app and title as soon as the search starts,
+        // with the matched characters highlighted once something is typed.
+        labels,
+        matched: search.matches.iter().map(|m| m.window_id).collect(),
+    }));
+    set_selection(active, manager, selection, reveal);
+}
+
+/// Smoothly springs the overview so `target`'s row sits in the middle of the
+/// screen vertically and `target`'s card sits in the middle of its viewport
+/// horizontally.
+///
+/// The floating shelf is pinned in view, so a window on it needs neither.
+fn reveal_window(displays: &mut [DisplayEntry], manager: &mut OverviewManager, target: Match) {
+    let Some(entry) = displays.get_mut(target.display) else {
+        return;
+    };
+    if entry.layout.center_window(&target.key) {
+        manager.animate_offsets(target.display, &entry.layout);
+    }
 }
 
 /// Snapshots the ECS into per-display layouts and builds the panels at
@@ -1223,6 +2002,11 @@ fn open_displays(
     manager.set_live_limits(
         scene.config.overview_live_previews(),
         scene.config.overview_live_margin(),
+    );
+    manager.set_ring_style(
+        scene.config.overview_ring_color(),
+        scene.config.overview_ring_width(),
+        scene.config.overview_ring_gap(),
     );
     // Checked on every open: permission can be granted (or revoked) while
     // paneru runs. Without it, cards show the app icon and title instead.
@@ -1363,6 +2147,7 @@ fn gather_inner(
                 f64::from(viewport.min.x) - origin.0,
                 f64::from(viewport.max.x) - origin.0,
             );
+            layout.auto_center = scene.config.auto_center();
             Some(DisplayEntry {
                 display_id,
                 cg_bounds: display_rect,

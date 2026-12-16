@@ -1,24 +1,26 @@
 //! Core Animation layer primitives and card/row label builders for the
 //! overview overlay panels.
 
+use std::sync::Arc;
+
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_app_kit::NSFont;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage};
-use objc2_foundation::{NSString, ns_string};
+use objc2_foundation::{NSArray, NSRange, NSSize, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming as _, CASpringAnimation,
-    CATextLayer, kCAAlignmentCenter, kCAAlignmentLeft, kCAFillModeForwards, kCAGravityResizeAspect,
-    kCATruncationEnd,
+    CATextLayer, kCAAlignmentCenter, kCAAlignmentLeft, kCAAlignmentRight, kCAFillModeForwards,
+    kCAGravityResizeAspect, kCATruncationEnd,
 };
 
+use super::view::CardMatch;
 use super::{Rect, Spring};
 
-/// Corner radius and focus ring width of a card when fully open, in points.
+/// Corner radius of a card when fully open, in points.
 pub(super) const CARD_RADIUS: f64 = 10.0;
-const RING_WIDTH: f64 = 2.5;
 
 /// Without previews: a card's app icon size and title font size when fully
 /// open, in points.
@@ -74,6 +76,381 @@ pub(super) fn row_label(virtual_index: u32, rect: &Rect, scale: f64) -> Animated
     let h = (LABEL_FONT_SIZE * 1.3).min(rect.h);
     let rect = Rect::new(rect.x + 4.0, rect.y + rect.h - h - 2.0, rect.w - 8.0, h);
     Animated::new(Retained::into_super(text), rect, rect, (0.0, 1.0))
+}
+
+/// Size of the search field's text, in points.
+const SEARCH_FONT_SIZE: f64 = 20.0;
+const SEARCH_COUNT_FONT_SIZE: f64 = 13.0;
+
+/// The search field's layers.
+pub(super) struct SearchBar {
+    pub(super) bar: Retained<CALayer>,
+    text: Retained<CATextLayer>,
+    /// "3 matches", on the right.
+    count: Retained<CATextLayer>,
+    /// The blinking insertion point, after the typed text.
+    caret: Retained<CALayer>,
+    /// Where the text starts, and how wide it may get, in bar points.
+    text_x: f64,
+    text_w: f64,
+    /// Last rendered `(query, match_count)` while visible; avoids redundant
+    /// `CATextLayer` re-rasterisation and caret measurement on unchanged updates.
+    shown: Option<(String, usize)>,
+}
+
+impl SearchBar {
+    /// Shows `query` and `matches`, re-rasterising only the parts that changed.
+    pub(super) fn show(&mut self, query: &str, matches: usize) {
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|(prev_query, prev_matches)| {
+                prev_query == query && *prev_matches == matches
+            })
+        {
+            return;
+        }
+        let query_changed = self
+            .shown
+            .as_ref()
+            .is_none_or(|(prev_query, _)| prev_query != query);
+        let count_changed = self
+            .shown
+            .as_ref()
+            .is_none_or(|(prev_query, prev_matches)| {
+                prev_query.is_empty() != query.is_empty() || *prev_matches != matches
+            });
+        if query_changed {
+            let (text, alpha) = if query.is_empty() {
+                ("Search windows by title or app", 0.55)
+            } else {
+                (query, 1.0)
+            };
+            unsafe { self.text.setString(Some(&NSString::from_str(text))) };
+            self.text
+                .setForegroundColor(Some(&color(1.0, 1.0, 1.0, alpha)));
+            self.place_caret(query);
+            blink(&self.caret);
+        }
+        if count_changed {
+            let count = match (query.is_empty(), matches) {
+                (true, _) => String::new(),
+                (false, 0) => "No matches".to_owned(),
+                (false, 1) => "1 match".to_owned(),
+                (false, n) => format!("{n} matches"),
+            };
+            unsafe { self.count.setString(Some(&NSString::from_str(&count))) };
+            // Red edge when nothing matches, blue otherwise.
+            let edge = if !query.is_empty() && matches == 0 {
+                color(1.0, 0.45, 0.45, 1.0)
+            } else {
+                match_color()
+            };
+            self.bar.setBorderColor(Some(&edge));
+        }
+        if self.shown.is_none() {
+            self.bar.setHidden(false);
+        }
+        self.shown = Some((query.to_owned(), matches));
+    }
+
+    /// Hides the search bar and stops the caret blink animation.
+    pub(super) fn hide(&mut self) {
+        if self.shown.take().is_some() {
+            self.bar.setHidden(true);
+            self.caret.removeAnimationForKey(ns_string!("blink"));
+        }
+    }
+
+    /// Moves the caret to the end of `query`.
+    fn place_caret(&self, query: &str) {
+        // Before the placeholder when empty, as in a text field.
+        let x = if query.is_empty() {
+            self.text_x - 4.0
+        } else {
+            self.text_x + text_width(query, SEARCH_FONT_SIZE, true).min(self.text_w) + 1.0
+        };
+        let mut frame = self.caret.frame();
+        frame.origin.x = x;
+        self.caret.setFrame(frame);
+    }
+}
+
+/// Width of `text` set in the system font at `size` points.
+fn text_width(text: &str, size: f64, bold: bool) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let font = if bold {
+        NSFont::boldSystemFontOfSize(size)
+    } else {
+        NSFont::systemFontOfSize(size)
+    };
+    let string = NSString::from_str(text);
+    let size: NSSize = unsafe {
+        let attributes: Retained<AnyObject> = msg_send![
+            class!(NSDictionary),
+            dictionaryWithObject: &*font,
+            forKey: ns_string!("NSFont")
+        ];
+        msg_send![&*string, sizeWithAttributes: &*attributes]
+    };
+    size.width
+}
+
+/// Blinks `layer` on and off like a text caret, until it is removed.
+fn blink(layer: &CALayer) {
+    let values = NSArray::from_retained_slice(&[ns_number(1.0), ns_number(0.0)]);
+    let times = NSArray::from_retained_slice(&[ns_number(0.0), ns_number(0.5)]);
+    unsafe {
+        let animation: Retained<AnyObject> = msg_send![
+            class!(CAKeyframeAnimation),
+            animationWithKeyPath: ns_string!("opacity")
+        ];
+        let _: () = msg_send![&*animation, setValues: &*values];
+        let _: () = msg_send![&*animation, setKeyTimes: &*times];
+        let _: () = msg_send![&*animation, setCalculationMode: ns_string!("discrete")];
+        let _: () = msg_send![&*animation, setDuration: 1.06_f64];
+        let _: () = msg_send![&*animation, setRepeatCount: f32::INFINITY];
+        let _: () = msg_send![layer, addAnimation: &*animation, forKey: ns_string!("blink")];
+    }
+}
+
+/// The search field: a rounded bar centred near the top of a panel `width`
+/// points wide, `top` points down (below a notch), above the rows (it
+/// doesn't scroll with them).
+pub(super) fn search_bar(width: f64, top: f64, scale: f64) -> SearchBar {
+    let (w, h) = (560.0_f64.min(width - 32.0), 46.0);
+    let bar = CALayer::new();
+    bar.setFrame(CGRect::new(
+        CGPoint::new((width - w) / 2.0, top + 12.0),
+        CGSize::new(w, h),
+    ));
+    bar.setBackgroundColor(Some(&color(0.09, 0.10, 0.12, 0.94)));
+    bar.setBorderColor(Some(&match_color()));
+    bar.setBorderWidth(1.5);
+    bar.setCornerRadius(h / 2.0);
+    bar.setShadowColor(Some(&color(0.0, 0.0, 0.0, 1.0)));
+    bar.setShadowOpacity(0.5);
+    bar.setShadowRadius(12.0);
+    bar.setShadowOffset(CGSize::new(0.0, 4.0));
+    bar.setHidden(true);
+
+    let count_w = 110.0;
+    let text_w = (w - 48.0 - count_w).max(1.0);
+    let text = text_layer(
+        "",
+        &NSFont::boldSystemFontOfSize(SEARCH_FONT_SIZE),
+        SEARCH_FONT_SIZE,
+        unsafe { kCAAlignmentLeft },
+        scale,
+    );
+    let text_h = SEARCH_FONT_SIZE * 1.3;
+    text.setFrame(CGRect::new(
+        CGPoint::new(26.0, (h - text_h) / 2.0),
+        CGSize::new(text_w, text_h),
+    ));
+    bar.addSublayer(&text);
+
+    let count = text_layer(
+        "",
+        &NSFont::systemFontOfSize(SEARCH_COUNT_FONT_SIZE),
+        SEARCH_COUNT_FONT_SIZE,
+        unsafe { kCAAlignmentRight },
+        scale,
+    );
+    count.setForegroundColor(Some(&color(1.0, 1.0, 1.0, 0.6)));
+    let count_h = SEARCH_COUNT_FONT_SIZE * 1.3;
+    count.setFrame(CGRect::new(
+        CGPoint::new(w - 22.0 - count_w, (h - count_h) / 2.0),
+        CGSize::new(count_w, count_h),
+    ));
+    bar.addSublayer(&count);
+
+    let caret = CALayer::new();
+    let caret_h = SEARCH_FONT_SIZE * 1.2;
+    caret.setFrame(CGRect::new(
+        CGPoint::new(22.0, (h - caret_h) / 2.0),
+        CGSize::new(2.0, caret_h),
+    ));
+    caret.setBackgroundColor(Some(&match_color()));
+    caret.setCornerRadius(1.0);
+    bar.addSublayer(&caret);
+    SearchBar {
+        bar,
+        text,
+        count,
+        caret,
+        text_x: 26.0,
+        text_w,
+        shown: None,
+    }
+}
+
+/// Colour of the characters a search matched.
+fn match_color() -> CFRetained<CGColor> {
+    color(0.55, 0.75, 1.0, 1.0)
+}
+
+struct RenderedLine {
+    text: Arc<str>,
+    hits: Vec<usize>,
+}
+
+impl RenderedLine {
+    fn matches(&self, text: &str, hits: &[usize]) -> bool {
+        &*self.text == text && self.hits.as_slice() == hits
+    }
+}
+
+/// A strip along the bottom of a card naming its app and title, with the
+/// characters the search matched highlighted. Laid out in the card's bounds
+/// space (see [`add_tile`]).
+pub(super) struct SearchLabel {
+    pub(super) bar: Retained<CALayer>,
+    app: Retained<CATextLayer>,
+    title: Retained<CATextLayer>,
+    /// Bounds-space length of one point once open.
+    unit: f64,
+    last_app: Option<RenderedLine>,
+    last_title: Option<RenderedLine>,
+}
+
+impl SearchLabel {
+    const APP_FONT: f64 = 14.0;
+    const TITLE_FONT: f64 = 12.5;
+
+    /// A label strip along the bottom of `card`, added to `parent` (a
+    /// layer covering the card).
+    pub(super) fn new(card: &Animated, parent: &CALayer, scale: f64) -> Self {
+        let unit = card.open_points(1.0);
+        let (w, h) = card.base;
+        let bar_h = (unit * 48.0).min(h);
+        let bar = CALayer::new();
+        bar.setFrame(CGRect::new(
+            CGPoint::new(0.0, h - bar_h),
+            CGSize::new(w, bar_h),
+        ));
+        bar.setBackgroundColor(Some(&color(0.05, 0.06, 0.08, 0.88)));
+        let line = |y: f64, size: f64| {
+            let text = CATextLayer::new();
+            text.setTruncationMode(unsafe { kCATruncationEnd });
+            text.setAlignmentMode(unsafe { kCAAlignmentLeft });
+            // Rendered at its size on screen, not at the window's: the card
+            // scales it down, and big windows would make huge textures.
+            text.setContentsScale(scale / unit.max(f64::EPSILON));
+            text.setFrame(CGRect::new(
+                CGPoint::new(unit * 8.0, y),
+                CGSize::new((w - unit * 16.0).max(1.0), unit * size * 1.3),
+            ));
+            bar.addSublayer(&text);
+            text
+        };
+        let app = line(unit * 5.0, Self::APP_FONT);
+        let title = line(unit * 25.0, Self::TITLE_FONT);
+        parent.addSublayer(&bar);
+        Self {
+            bar,
+            app,
+            title,
+            unit,
+            last_app: None,
+            last_title: None,
+        }
+    }
+
+    pub(super) fn show(&mut self, label: &CardMatch) {
+        if self
+            .last_app
+            .as_ref()
+            .is_none_or(|prev| !prev.matches(&label.app, &label.app_hits))
+        {
+            let string = highlighted(
+                &label.app,
+                &label.app_hits,
+                self.unit * Self::APP_FONT,
+                true,
+            );
+            unsafe { self.app.setString(Some(&string)) };
+            self.last_app = Some(RenderedLine {
+                text: label.app.clone(),
+                hits: label.app_hits.clone(),
+            });
+        }
+        if self
+            .last_title
+            .as_ref()
+            .is_none_or(|prev| !prev.matches(&label.title, &label.title_hits))
+        {
+            let string = highlighted(
+                &label.title,
+                &label.title_hits,
+                self.unit * Self::TITLE_FONT,
+                false,
+            );
+            unsafe { self.title.setString(Some(&string)) };
+            self.last_title = Some(RenderedLine {
+                text: label.title.clone(),
+                hits: label.title_hits.clone(),
+            });
+        }
+        if self.bar.isHidden() {
+            self.bar.setHidden(false);
+        }
+    }
+
+    pub(super) fn hide(&self) {
+        if !self.bar.isHidden() {
+            self.bar.setHidden(true);
+        }
+    }
+}
+
+/// `text` at `size` points, with the characters at `hits` (char indices)
+/// bold and in [`match_color`].
+fn highlighted(text: &str, hits: &[usize], size: f64, bold: bool) -> Retained<AnyObject> {
+    let string = NSString::from_str(text);
+    let attributed: Retained<AnyObject> = unsafe {
+        msg_send![
+            msg_send![class!(NSMutableAttributedString), alloc],
+            initWithString: &*string
+        ]
+    };
+    // CoreText's keys: what CATextLayer draws with.
+    let font_key = ns_string!("NSFont");
+    let color_key = ns_string!("CTForegroundColor");
+    let cf = |object: &objc2_core_foundation::CFType| -> *const AnyObject {
+        std::ptr::from_ref(object).cast()
+    };
+    let add = |key: &NSString, value: *const AnyObject, range: NSRange| {
+        let _: () =
+            unsafe { msg_send![&*attributed, addAttribute: key, value: value, range: range] };
+    };
+    let regular = if bold {
+        NSFont::boldSystemFontOfSize(size)
+    } else {
+        NSFont::systemFontOfSize(size)
+    };
+    let hit_font = NSFont::boldSystemFontOfSize(size);
+    let plain = color(1.0, 1.0, 1.0, if bold { 1.0 } else { 0.88 });
+    let accent = match_color();
+    let all = NSRange::new(0, string.length());
+    add(font_key, Retained::as_ptr(&regular).cast(), all);
+    add(color_key, cf(&plain), all);
+    // Char indices to UTF-16 ranges.
+    let mut offset = 0;
+    let mut hits = hits.iter().peekable();
+    for (i, c) in text.chars().enumerate() {
+        let len = c.len_utf16();
+        if hits.peek() == Some(&&i) {
+            hits.next();
+            let range = NSRange::new(offset, len);
+            add(font_key, Retained::as_ptr(&hit_font).cast(), range);
+            add(color_key, cf(&accent), range);
+        }
+        offset += len;
+    }
+    attributed
 }
 
 /// A card without a preview: a plain tile with the app icon and the window
@@ -205,6 +582,13 @@ pub(super) struct Animated {
     /// Corner radius in bounds space when fully open; grows in like `ring`
     /// so the full-size frame at progress 0 has square corners.
     pub(super) corner: f64,
+    /// Rounded and clipped with `layer` (a card's content, which does the
+    /// clipping so the outline can sit outside the card).
+    clip: Option<Retained<CALayer>>,
+    /// Draws the ring outside the layer, `gap` (bounds space, when fully
+    /// open) away from its edge, instead of as `layer`'s own inward border.
+    outline: Option<Retained<CALayer>>,
+    gap: f64,
     /// Monotonic counter giving each additive morph animation a unique key on
     /// `layer` so rapid consecutive morphs compose rather than overwrite.
     morph_seq: u64,
@@ -234,16 +618,76 @@ impl Animated {
             base,
             ring: 0.0,
             corner: 0.0,
+            clip: None,
+            outline: None,
+            gap: 0.0,
             morph_seq: 0,
         }
     }
 
-    pub(super) fn set_ring(&mut self, on: bool) {
-        self.ring = if on {
-            self.open_points(RING_WIDTH)
-        } else {
-            0.0
-        };
+    /// Clips to `clip` instead of the layer's own bounds and draws the ring
+    /// on an outline around the layer, `gap` points out when fully open, so
+    /// it doesn't cover the edge of what the layer shows.
+    pub(super) fn ring_outside(
+        &mut self,
+        clip: Retained<CALayer>,
+        color: &CGColor,
+        width: f64,
+        gap: f64,
+    ) {
+        self.layer.setMasksToBounds(false);
+        clip.setMasksToBounds(true);
+        let outline = CALayer::new();
+        outline.setPosition(CGPoint::new(self.base.0 / 2.0, self.base.1 / 2.0));
+        outline.setBorderColor(Some(color));
+        self.layer.addSublayer(&outline);
+        self.ring = self.open_points(width);
+        self.gap = self.open_points(gap);
+        self.clip = Some(clip);
+        self.outline = Some(outline);
+    }
+
+    /// Visits each layer property that grows in with progress: the layer, the
+    /// key path, its value at progress 0, and how much it grows by progress 1
+    /// (the outline's size starts from the layer's).
+    fn for_each_decoration(&self, mut visit: impl FnMut(&CALayer, &'static NSString, f64, f64)) {
+        let corner = ns_string!("cornerRadius");
+        visit(&self.layer, corner, 0.0, self.corner);
+        if let Some(clip) = &self.clip {
+            visit(clip, corner, 0.0, self.corner);
+        }
+        if let Some(outline) = &self.outline {
+            let out = self.gap + self.ring;
+            visit(outline, ns_string!("borderWidth"), 0.0, self.ring);
+            visit(outline, corner, 0.0, self.corner + out);
+            visit(
+                outline,
+                ns_string!("bounds.size.width"),
+                self.base.0,
+                2.0 * out,
+            );
+            visit(
+                outline,
+                ns_string!("bounds.size.height"),
+                self.base.1,
+                2.0 * out,
+            );
+        }
+    }
+
+    /// Sets the decorations for progress `p`, without animating.
+    pub(super) fn decorate(&self, p: f64) {
+        let p = p.clamp(0.0, 1.0);
+        self.for_each_decoration(|layer, key, start, grow| {
+            set_key_path(layer, key, start + grow * p);
+        });
+    }
+
+    /// Changes selection without disturbing the ring's geometry animation.
+    pub(super) fn show_ring(&self, on: bool) {
+        if let Some(outline) = &self.outline {
+            outline.setHidden(!on);
+        }
     }
 
     /// Bounds-space length that renders as `points` when fully open.
@@ -277,9 +721,7 @@ impl Animated {
 
     pub(super) fn set(&self, p: f64) {
         self.apply(&self.frame(p), self.opacity_at(p));
-        let p = p.clamp(0.0, 1.0);
-        self.layer.setBorderWidth(self.ring * p);
-        self.layer.setCornerRadius(self.corner * p);
+        self.decorate(p);
     }
 
     fn spring_between(
@@ -337,15 +779,18 @@ impl Animated {
         let (a, b) = (self.frame(spring.from), self.frame(spring.to));
         let opacity = (self.opacity_at(spring.from), self.opacity_at(spring.to));
         self.spring_between(&a, &b, opacity, spring, duration);
-        for (key, full) in [
-            (ns_string!("borderWidth"), self.ring),
-            (ns_string!("cornerRadius"), self.corner),
-        ] {
+        if let Some(outline) = &self.outline {
+            outline.removeAllAnimations();
+        }
+        if let Some(clip) = &self.clip {
+            clip.removeAllAnimations();
+        }
+        self.for_each_decoration(|layer, key, start, full| {
             if full <= 0.0 {
-                continue;
+                return;
             }
-            let at = |p: f64| full * p.clamp(0.0, 1.0);
-            set_key_path(&self.layer, key, at(spring.to));
+            let at = |p: f64| start + full * p.clamp(0.0, 1.0);
+            set_key_path(layer, key, at(spring.to));
             let grow = spring_anim(
                 key,
                 &ns_number(at(spring.from)),
@@ -353,8 +798,8 @@ impl Animated {
                 spring,
                 duration,
             );
-            self.layer.addAnimation_forKey(&grow, Some(key));
-        }
+            layer.addAnimation_forKey(&grow, Some(key));
+        });
     }
 
     /// Moves the open (and rest) frame to new targets, springing from where
@@ -412,8 +857,7 @@ impl Animated {
                 }
             }
         }
-        self.layer.setBorderWidth(self.ring);
-        self.layer.setCornerRadius(self.corner);
+        self.decorate(1.0);
     }
 }
 
@@ -423,6 +867,96 @@ mod tests {
 
     use super::*;
     use crate::overview::SPRING_RESPONSE;
+
+    #[test]
+    fn search_label_and_bar_skip_redundant_text_updates() {
+        let frame = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let card = Animated::new(CALayer::new(), frame, frame, (1.0, 1.0));
+        let parent = CALayer::new();
+        let mut label = SearchLabel::new(&card, &parent, 2.0);
+        let first = CardMatch {
+            app: "Brave Browser".into(),
+            title: "GitHub - paneru".into(),
+            app_hits: vec![0, 1, 2, 3, 4],
+            title_hits: vec![],
+        };
+        label.show(&first);
+        let app_ptr = label.app.string().map(|s| Retained::as_ptr(&s) as usize);
+        let title_ptr = label.title.string().map(|s| Retained::as_ptr(&s) as usize);
+        assert!(app_ptr.is_some() && title_ptr.is_some());
+
+        // Identical match leaves both CATextLayers untouched.
+        label.show(&first);
+        assert_eq!(
+            label.app.string().map(|s| Retained::as_ptr(&s) as usize),
+            app_ptr
+        );
+        assert_eq!(
+            label.title.string().map(|s| Retained::as_ptr(&s) as usize),
+            title_ptr
+        );
+
+        // Changing only title_hits re-renders title without touching app.
+        let second = CardMatch {
+            title_hits: vec![0, 3],
+            ..first
+        };
+        label.show(&second);
+        assert_eq!(
+            label.app.string().map(|s| Retained::as_ptr(&s) as usize),
+            app_ptr
+        );
+        assert_ne!(
+            label.title.string().map(|s| Retained::as_ptr(&s) as usize),
+            title_ptr
+        );
+
+        // SearchBar caches `(query, matches)` and updates only count when query is unchanged.
+        let mut bar = search_bar(1200.0, 0.0, 2.0);
+        assert!(bar.bar.isHidden());
+        bar.show("brave", 3);
+        assert!(!bar.bar.isHidden());
+        let text_ptr = bar.text.string().map(|s| Retained::as_ptr(&s) as usize);
+        let count_ptr = bar.count.string().map(|s| Retained::as_ptr(&s) as usize);
+        bar.show("brave", 3);
+        assert_eq!(
+            bar.text.string().map(|s| Retained::as_ptr(&s) as usize),
+            text_ptr
+        );
+        assert_eq!(
+            bar.count.string().map(|s| Retained::as_ptr(&s) as usize),
+            count_ptr
+        );
+        bar.show("brave", 2);
+        assert_eq!(
+            bar.text.string().map(|s| Retained::as_ptr(&s) as usize),
+            text_ptr
+        );
+        assert_ne!(
+            bar.count.string().map(|s| Retained::as_ptr(&s) as usize),
+            count_ptr
+        );
+        bar.hide();
+        assert!(bar.bar.isHidden());
+        assert!(unsafe { bar.caret.animationForKey(ns_string!("blink")) }.is_none());
+    }
+
+    #[test]
+    fn showing_a_ring_during_opening_preserves_its_animated_geometry() {
+        let frame = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let mut card = Animated::new(CALayer::new(), frame, frame, (1.0, 1.0));
+        card.corner = 12.0;
+        card.ring_outside(CALayer::new(), &color(1.0, 1.0, 1.0, 1.0), 4.0, 2.0);
+        card.show_ring(false);
+        card.set(0.25);
+
+        let outline = card.outline.as_ref().unwrap();
+        assert!(outline.isHidden());
+        card.show_ring(true);
+        assert!(!outline.isHidden());
+        assert!((outline.borderWidth() - 1.0).abs() < 1e-6);
+        assert!((card.layer.cornerRadius() - 3.0).abs() < 1e-6);
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     struct AnimIdentity {

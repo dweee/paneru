@@ -634,6 +634,37 @@ impl Config {
             .max(0.0)
     }
 
+    /// See [`OverviewOptions::ring_color`].
+    pub fn overview_ring_color(&self) -> (f64, f64, f64) {
+        self.inner()
+            .overview
+            .as_ref()
+            .and_then(|o| o.ring_color.as_deref())
+            .map_or((0.45, 0.65, 1.0), parse_hex_color)
+    }
+
+    /// See [`OverviewOptions::ring_width`].
+    pub fn overview_ring_width(&self) -> f64 {
+        self.inner()
+            .overview
+            .as_ref()
+            .and_then(|o| o.ring_width)
+            .filter(|w| w.is_finite())
+            .unwrap_or(2.5)
+            .max(0.0)
+    }
+
+    /// See [`OverviewOptions::ring_gap`].
+    pub fn overview_ring_gap(&self) -> f64 {
+        self.inner()
+            .overview
+            .as_ref()
+            .and_then(|o| o.ring_gap)
+            .filter(|g| g.is_finite())
+            .unwrap_or(2.0)
+            .max(0.0)
+    }
+
     pub fn swipe_vertical(&self) -> bool {
         let config = self.inner();
         config
@@ -1197,7 +1228,7 @@ fn resolve_menubar_color(hex: &str) -> (f64, f64, f64) {
 
 fn parse_hex_color(hex: &str) -> (f64, f64, f64) {
     let hex = hex.strip_prefix('#').unwrap_or(hex);
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return (1.0, 1.0, 1.0);
     }
     let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(255);
@@ -1301,6 +1332,14 @@ pub struct OverviewOptions {
     /// a card keeps streaming, so cards scrolled just out of view don't
     /// stop and restart. Default: 0.
     pub live_margin: Option<f64>,
+    /// Colour of the ring around the focused or selected card, as
+    /// `"#rrggbb"`. Default: `"#73a6ff"`.
+    pub ring_color: Option<String>,
+    /// Width of that ring when fully open, in points. Default: 2.5.
+    pub ring_width: Option<f64>,
+    /// Space between a card's edge and its ring (which sits outside the
+    /// card), in points when fully open. Default: 2.
+    pub ring_gap: Option<f64>,
 }
 
 impl InnerConfig {
@@ -2809,6 +2848,7 @@ fn test_parse_hex_color_malformed_hex() {
     // Non-hex digits fall back to 255 per channel.
     assert_eq!(parse_hex_color("ZZZZZZ"), (1.0, 1.0, 1.0));
     assert_eq!(parse_hex_color("GG0000"), (1.0, 0.0, 0.0));
+    assert_eq!(parse_hex_color("#€€"), (1.0, 1.0, 1.0));
 }
 
 #[test]
@@ -3579,6 +3619,12 @@ live_margin = 0.5
     assert_eq!(config.overview_live_margin(), 0.5);
     let negative = Config::try_from("[overview]\nlive_margin = -1.0\n").expect("parses");
     assert_eq!(negative.overview_live_margin(), 0.0);
+    assert_eq!(defaults.overview_ring_width(), 2.5);
+    let ring = Config::try_from("[overview]\nring_color = \"#ff8800\"\nring_width = 4.0\n")
+        .expect("parses");
+    assert_eq!(ring.overview_ring_color(), (1.0, 136.0 / 255.0, 0.0));
+    assert_eq!(ring.overview_ring_width(), 4.0);
+    assert_eq!(defaults.overview_ring_gap(), 2.0);
 }
 
 #[test]

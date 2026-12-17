@@ -4,10 +4,10 @@
   inputs = {
     flake-parts.url = "github:hercules-ci/flake-parts/63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc";
     import-tree.url = "github:vic/import-tree/eb1b52eaecc57f7c136d07ae8a93e724dfecac46";
-    nixpkgs.url = "github:nixos/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
-    crane.url = "github:ipetkov/crane/5b11710bb76ad7a97764dc630775a89d34d8c019";
+    nixpkgs.url = "github:nixos/nixpkgs/0e38b80e89954d74990f056730ca713b6d95cdd6";
+    crane.url = "github:ipetkov/crane/d998cece3aa3e1b6bbb405f361af53b7e3682406";
     nix-darwin = {
-      url = "github:nix-darwin/nix-darwin/ae70586711ad0be3f5a17b542809c9bc190f207a";
+      url = "github:nix-darwin/nix-darwin/6243c96409db44b509eb82bd0fefb04944c30bea";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };

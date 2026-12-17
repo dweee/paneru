@@ -12,6 +12,7 @@
 mod capture;
 mod layers;
 mod live;
+pub mod search;
 pub mod view;
 
 /// Display-local, Y-down rectangle in points.
@@ -186,7 +187,12 @@ pub struct StripPlacement<K> {
     /// off-viewport columns stay visible on either side.
     pub ribbon: Rect,
     /// User pan of the tiled columns, in overview points (positive = right).
+    /// Committed back to the ECS strip on close.
     pub pan: f64,
+    /// Visual-only pan applied by keyboard selection centering, in overview
+    /// points. `None` when not keyboard-centered; ignored when committing to
+    /// the ECS unless superseded by a manual trackpad scroll.
+    pub view_pan: Option<f64>,
     pub windows: Vec<WindowPlacement<K>>,
 }
 
@@ -197,12 +203,19 @@ pub struct DisplayLayout<K> {
     #[allow(dead_code, reason = "useful to callers; kept for the zoom work")]
     pub scale: f64,
     /// User scroll of the whole stack, in points (positive = content up).
+    /// Committed back to the ECS on close without a pick.
     pub scroll: f64,
+    /// Visual-only vertical scroll applied by keyboard selection centering.
+    /// `None` when not keyboard-scrolled; ignored when closing without a pick.
+    pub view_scroll: Option<f64>,
     /// Vertical margins the stack scrolls within.
     pub margins: (f64, f64),
     /// Horizontal span (display-local) paneru keeps a focused window inside;
     /// see `reanchor`. Defaults to the full display width.
     pub work_area: (f64, f64),
+    /// Whether paneru's `auto_center` option is enabled (centres a picked
+    /// window when the row wasn't manually panned).
+    pub auto_center: bool,
     pub strips: Vec<StripPlacement<K>>,
     /// Floating windows parked in a pinned top-right shelf above the strips.
     pub floating: Vec<WindowPlacement<K>>,
@@ -363,6 +376,7 @@ pub fn layout_display<K: Clone>(
                 viewport_overview,
                 ribbon,
                 pan: 0.0,
+                view_pan: None,
                 windows,
             }
         })
@@ -372,17 +386,73 @@ pub fn layout_display<K: Clone>(
         size,
         scale,
         scroll: 0.0,
+        view_scroll: None,
         margins: (top, bottom),
         work_area: (0.0, width),
+        auto_center: false,
         strips: placements,
         floating: floating_placements,
     }
 }
 
+impl<K> StripPlacement<K> {
+    /// Horizontal pan currently displayed in the overview, in overview points.
+    pub fn shown_pan(&self) -> f64 {
+        self.view_pan.unwrap_or(self.pan)
+    }
+
+    /// Horizontal pan committed back to the ECS strip. When `picked` is `true`
+    /// and keyboard centering is active on this row, any earlier trackpad pan
+    /// is ignored so the picked window lands at paneru's normal strip position.
+    fn committed_pan(&self, picked: bool) -> f64 {
+        if picked && self.view_pan.is_some() {
+            0.0
+        } else {
+            self.pan
+        }
+    }
+}
+
+impl<K: PartialEq> StripPlacement<K> {
+    /// Shift, in display points, that brings tiled window `focus` to where
+    /// paneru will place it on close from the committed pan:
+    /// - When `center` is `true` and the row has no committed manual pan,
+    ///   centres `focus` on the display, clamped to `work_area`.
+    /// - Otherwise, shifts by the shortfall needed to bring `focus` inside
+    ///   `work_area`.
+    fn focus_shift_points(
+        &self,
+        focus: &K,
+        scale: f64,
+        work_area: (f64, f64),
+        display_width: f64,
+        picked: bool,
+        center: bool,
+    ) -> f64 {
+        let pan = self.committed_pan(picked) / scale;
+        self.windows
+            .iter()
+            .find(|w| &w.key == focus)
+            .map_or(0.0, |w| {
+                let panned = w.layout.offset(pan, 0.0);
+                if center && pan.abs() < 0.5 {
+                    centering_shift(&panned, display_width, work_area)
+                } else {
+                    exposing_shift(&panned, work_area)
+                }
+            })
+    }
+}
+
 impl<K> DisplayLayout<K> {
+    /// Vertical scroll currently displayed in the overview, in points.
+    pub fn shown_scroll(&self) -> f64 {
+        self.view_scroll.unwrap_or(self.scroll)
+    }
+
     /// Row index whose band contains the display-local point.
     pub fn strip_at(&self, x: f64, y: f64) -> Option<usize> {
-        let y = y + self.scroll;
+        let y = y + self.shown_scroll();
         self.strips.iter().position(|strip| {
             let band = &strip.ribbon;
             x >= 0.0 && x < self.size.0 && y >= strip.label.y && y < band.y + band.h
@@ -394,9 +464,13 @@ impl<K> DisplayLayout<K> {
     /// when the stack overflows. Returns whether anything moved.
     pub fn scroll_by(&mut self, dy: f64) -> bool {
         let (min, max) = self.scroll_range();
-        let next = (self.scroll + dy).clamp(min, max);
-        let moved = (next - self.scroll).abs() > f64::EPSILON;
-        self.scroll = next;
+        let current = self.shown_scroll();
+        let next = (current + dy).clamp(min, max);
+        let moved = (next - current).abs() > f64::EPSILON;
+        if moved {
+            self.scroll = next;
+            self.view_scroll = None;
+        }
         moved
     }
 
@@ -427,10 +501,64 @@ impl<K> DisplayLayout<K> {
         let Some(strip) = self.strips.get_mut(row) else {
             return false;
         };
-        let next = (strip.pan + dx).clamp(lo, hi);
-        let moved = (next - strip.pan).abs() > f64::EPSILON;
-        strip.pan = next;
+        let current = strip.shown_pan();
+        // When keyboard centering parked a strip outside the manual pan range
+        // (e.g. a narrow strip or the first/last column centered), ignore
+        // scrolls that have nowhere valid to pan or push further off-edge.
+        if (hi - lo).abs() <= f64::EPSILON
+            || (current > hi && dx >= 0.0)
+            || (current < lo && dx <= 0.0)
+        {
+            return false;
+        }
+        let next = (current + dx).clamp(lo, hi);
+        let moved = (next - current).abs() > f64::EPSILON;
+        if moved {
+            strip.pan = next;
+            strip.view_pan = None;
+        }
         moved
+    }
+
+    /// Visually centres `target`'s row vertically and `target`'s card
+    /// horizontally in the middle of the overview viewport without altering
+    /// the committed manual `scroll` / `pan` offsets.
+    ///
+    /// Returns whether the displayed scroll or pan changed.
+    pub fn center_window(&mut self, target: &K) -> bool
+    where
+        K: PartialEq,
+    {
+        let Some((row, card_centre_x, viewport_centre_x, viewport_centre_y)) =
+            self.strips.iter().enumerate().find_map(|(row, strip)| {
+                let window = strip.windows.iter().find(|w| &w.key == target)?;
+                Some((
+                    row,
+                    window.overview.centre().0,
+                    strip.viewport_overview.centre().0,
+                    strip.viewport_overview.centre().1,
+                ))
+            })
+        else {
+            return false;
+        };
+        let (top, bottom) = self.margins;
+        let middle_y = top + (self.size.1 - top - bottom) / 2.0;
+        let (min_scroll, max_scroll) = self.scroll_range();
+        let next_scroll = (viewport_centre_y - middle_y).clamp(min_scroll, max_scroll);
+        let scrolled = (next_scroll - self.shown_scroll()).abs() > f64::EPSILON;
+        if scrolled {
+            self.view_scroll = Some(next_scroll);
+        }
+
+        let next_pan = viewport_centre_x - card_centre_x;
+        let strip = &mut self.strips[row];
+        let panned = (next_pan - strip.shown_pan()).abs() > f64::EPSILON;
+        if panned {
+            strip.view_pan = Some(next_pan);
+        }
+
+        scrolled || panned
     }
 
     /// The `(min, max)` pan of one row, in overview points.
@@ -458,19 +586,376 @@ impl<K> DisplayLayout<K> {
         (lo.min(0.0) * self.scale, pinned_left.max(0.0) * self.scale)
     }
 
-    /// A row's pan in display points: how far committing it moves the strip.
+    /// How far, in points, closing into `row` with picked window `focus`
+    /// shifts it past its committed pan (centring when `auto_center` is
+    /// enabled and the row has no committed manual pan, else exposing by the
+    /// shortfall): see [`reanchor`].
+    pub fn focus_shift_points(&self, row: usize, focus: &K) -> f64
+    where
+        K: PartialEq,
+    {
+        self.strips.get(row).map_or(0.0, |strip| {
+            strip.focus_shift_points(
+                focus,
+                self.scale.max(f64::EPSILON),
+                self.work_area,
+                self.size.0,
+                true,
+                self.auto_center,
+            )
+        })
+    }
+
+    /// A row's committed manual pan in display points: how far committing it
+    /// moves the strip.
     pub fn pan_points(&self, row: usize) -> f64 {
-        self.strips
-            .get(row)
-            .map_or(0.0, |strip| strip.pan / self.scale.max(f64::EPSILON))
+        self.committed_pan_points(row, false)
+    }
+
+    /// A row's committed pan in display points; when `picked` is `true` and
+    /// the row was keyboard-centered, returns `0.0` so the picked window lands
+    /// at paneru's normal strip position.
+    pub fn committed_pan_points(&self, row: usize, picked: bool) -> f64 {
+        self.strips.get(row).map_or(0.0, |strip| {
+            strip.committed_pan(picked) / self.scale.max(f64::EPSILON)
+        })
     }
 }
 
-/// The row whose strip sits nearest the middle of the screen at the
-/// current scroll: the one the overview closes into.
-pub fn middle_row<K>(layout: &DisplayLayout<K>) -> Option<usize> {
+/// An arrow key's direction, for moving the overview's selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// A keyboard navigation move inside the open overview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverviewMove {
+    /// Step one card (or display) in a cardinal direction.
+    Step(Direction),
+    /// Jump to the first (leftmost) card in the current row.
+    RowFirst,
+    /// Jump to the last (rightmost) card in the current row.
+    RowLast,
+    /// Jump to the first (topmost) row on the current display.
+    StripFirst,
+    /// Jump to the last (bottommost) row on the current display.
+    StripLast,
+}
+
+/// The overview move a window command stands for while the overview is
+/// open, if any: focus west/east go left/right, focus first/last jump to the
+/// ends of the current row, focus north/south and directional
+/// virtual-workspace switches go up/down, and virtual first/last jump to the
+/// first/last row.
+pub fn overview_move(op: &crate::commands::Operation) -> Option<OverviewMove> {
+    use crate::commands::{Direction as Towards, Operation};
+    match op {
+        Operation::Focus(towards) => match towards {
+            Towards::West => Some(OverviewMove::Step(Direction::Left)),
+            Towards::East => Some(OverviewMove::Step(Direction::Right)),
+            Towards::North => Some(OverviewMove::Step(Direction::Up)),
+            Towards::South => Some(OverviewMove::Step(Direction::Down)),
+            Towards::First => Some(OverviewMove::RowFirst),
+            Towards::Last => Some(OverviewMove::RowLast),
+            Towards::Nth(_) => None,
+        },
+        Operation::Virtual(towards) => match towards {
+            Towards::North | Towards::West => Some(OverviewMove::Step(Direction::Up)),
+            Towards::South | Towards::East => Some(OverviewMove::Step(Direction::Down)),
+            Towards::First => Some(OverviewMove::StripFirst),
+            Towards::Last => Some(OverviewMove::StripLast),
+            Towards::Nth(_) => None,
+        },
+        Operation::FocusOrVirtual(Towards::North) => Some(OverviewMove::Step(Direction::Up)),
+        Operation::FocusOrVirtual(Towards::South) => Some(OverviewMove::Step(Direction::Down)),
+        _ => None,
+    }
+}
+
+/// Centre of a row's card where it shows while open: it moves with the
+/// row's displayed pan.
+fn shown_centre<K>(strip: &StripPlacement<K>, window: &WindowPlacement<K>) -> (f64, f64) {
+    let f = &window.overview;
+    (f.x + strip.shown_pan() + f.w / 2.0, f.y + f.h / 2.0)
+}
+
+/// The window next to `from` in `direction`, as the cards sit on screen,
+/// among those `allowed` (the search's matches, or all). Only the rows'
+/// windows: the floating shelf is not walked.
+///
+/// Left and right stay in `from`'s row and take the nearest card that way.
+/// Up and down move within a stacked column first, then go to the nearest
+/// row that way with an allowed card and take its card closest
+/// horizontally. `None` at an edge.
+pub fn neighbour<K: PartialEq + Clone>(
+    layout: &DisplayLayout<K>,
+    from: &K,
+    direction: Direction,
+    allowed: impl Fn(&K) -> bool,
+) -> Option<(usize, K)> {
+    let (row, here, half_width) = layout.strips.iter().enumerate().find_map(|(row, strip)| {
+        let window = strip.windows.iter().find(|w| &w.key == from)?;
+        Some((row, shown_centre(strip, window), window.overview.w / 2.0))
+    })?;
+    let candidates = |row: usize| {
+        let strip = &layout.strips[row];
+        strip
+            .windows
+            .iter()
+            .filter(|w| &w.key != from && allowed(&w.key))
+            .map(move |w| (shown_centre(strip, w), w.key.clone()))
+    };
+    let closest = |items: Vec<((f64, f64), K)>, distance: &dyn Fn((f64, f64)) -> (f64, f64)| {
+        items
+            .into_iter()
+            .min_by(|(a, _), (b, _)| {
+                distance(*a)
+                    .partial_cmp(&distance(*b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(_, key)| key)
+    };
+    match direction {
+        Direction::Left | Direction::Right => {
+            let sign = if direction == Direction::Right {
+                1.0
+            } else {
+                -1.0
+            };
+            let ahead: Vec<_> = candidates(row)
+                .filter(|((x, _), _)| (x - here.0) * sign > 1.0)
+                .collect();
+            let key = closest(ahead, &|(x, y)| ((x - here.0).abs(), (y - here.1).abs()))?;
+            Some((row, key))
+        }
+        Direction::Up | Direction::Down => {
+            let sign = if direction == Direction::Down {
+                1.0
+            } else {
+                -1.0
+            };
+            // A stacked window above or below, in the same column, first.
+            let stacked: Vec<_> = candidates(row)
+                .filter(|((x, y), _)| (y - here.1) * sign > 1.0 && (x - here.0).abs() < half_width)
+                .collect();
+            if let Some(key) = closest(stacked, &|(x, y)| ((y - here.1).abs(), (x - here.0).abs()))
+            {
+                return Some((row, key));
+            }
+            let rows: Box<dyn Iterator<Item = usize>> = if direction == Direction::Down {
+                Box::new(row + 1..layout.strips.len())
+            } else {
+                Box::new((0..row).rev())
+            };
+            rows.into_iter().find_map(|row| {
+                let items: Vec<_> = candidates(row).collect();
+                let key = closest(items, &|(x, y)| ((x - here.0).abs(), (y - here.1).abs()))?;
+                Some((row, key))
+            })
+        }
+    }
+}
+
+/// Cross-display extension of [`neighbour`]: moves within `from_display`
+/// first, and at its edge steps onto the nearest display in `direction` that
+/// holds an `allowed` tiled window.
+pub fn neighbour_across_displays<K: PartialEq + Clone>(
+    displays: &[(Rect, &DisplayLayout<K>)],
+    from_display: usize,
+    from: &K,
+    direction: Direction,
+    allowed: impl Fn(&K) -> bool,
+) -> Option<(usize, usize, K)> {
+    let &(from_bounds, from_layout) = displays.get(from_display)?;
+    if let Some((row, key)) = neighbour(from_layout, from, direction, &allowed) {
+        return Some((from_display, row, key));
+    }
+    let (fx, fy) = from_bounds.centre();
+    let (target_display, (_, target_layout)) = displays
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != from_display)
+        .filter(|(_, (_, layout))| {
+            layout
+                .strips
+                .iter()
+                .any(|strip| strip.windows.iter().any(|w| allowed(&w.key)))
+        })
+        .filter(|(_, (bounds, _))| {
+            let (cx, cy) = bounds.centre();
+            match direction {
+                Direction::Right => cx - fx > 1.0,
+                Direction::Left => fx - cx > 1.0,
+                Direction::Down => cy - fy > 1.0,
+                Direction::Up => fy - cy > 1.0,
+            }
+        })
+        .min_by(|(_, (a, _)), (_, (b, _))| {
+            let ka = display_step_key(from_bounds, *a, direction);
+            let kb = display_step_key(from_bounds, *b, direction);
+            ka.0.cmp(&kb.0)
+                .then_with(|| ka.1.total_cmp(&kb.1))
+                .then_with(|| ka.2.total_cmp(&kb.2))
+        })?;
+    let (row, key) = entry_window(target_layout, direction, &allowed)?;
+    Some((target_display, row, key))
+}
+
+/// Navigates the overview selection from `(from_display, from)` according to
+/// `movement`, skipping cards rejected by `allowed` (e.g. non-matching cards
+/// while a search is active).
+///
+/// - [`OverviewMove::Step`] moves to the neighbouring card, crossing onto an
+///   adjacent display at the outer edge.
+/// - [`OverviewMove::RowFirst`] / [`OverviewMove::RowLast`] jump to the
+///   leftmost / rightmost allowed card in the current row (top window in a
+///   stacked column, matching `LayoutStrip::first` / `last`).
+/// - [`OverviewMove::StripFirst`] / [`OverviewMove::StripLast`] jump to the
+///   first / last row on `from_display` holding an allowed card, picking the
+///   card closest horizontally to `from` (or `None` when already on that row).
+pub fn navigate_across_displays<K: PartialEq + Clone>(
+    displays: &[(Rect, &DisplayLayout<K>)],
+    from_display: usize,
+    from: &K,
+    movement: OverviewMove,
+    allowed: impl Fn(&K) -> bool,
+) -> Option<(usize, usize, K)> {
+    match movement {
+        OverviewMove::Step(direction) => {
+            neighbour_across_displays(displays, from_display, from, direction, allowed)
+        }
+        OverviewMove::RowFirst | OverviewMove::RowLast => {
+            let &(_, layout) = displays.get(from_display)?;
+            let row = layout
+                .strips
+                .iter()
+                .position(|strip| strip.windows.iter().any(|w| &w.key == from))?;
+            let strip = &layout.strips[row];
+            let first = movement == OverviewMove::RowFirst;
+            let key = strip
+                .windows
+                .iter()
+                .filter(|w| allowed(&w.key))
+                .min_by(|a, b| {
+                    let (ax, ay) = shown_centre(strip, a);
+                    let (bx, by) = shown_centre(strip, b);
+                    let x_cmp = if first {
+                        ax.total_cmp(&bx)
+                    } else {
+                        bx.total_cmp(&ax)
+                    };
+                    x_cmp.then_with(|| ay.total_cmp(&by))
+                })?
+                .key
+                .clone();
+            Some((from_display, row, key))
+        }
+        OverviewMove::StripFirst | OverviewMove::StripLast => {
+            let &(_, layout) = displays.get(from_display)?;
+            let (from_row, here) = layout.strips.iter().enumerate().find_map(|(row, strip)| {
+                let window = strip.windows.iter().find(|w| &w.key == from)?;
+                Some((row, shown_centre(strip, window)))
+            })?;
+            let row_has_allowed =
+                |row: usize| layout.strips[row].windows.iter().any(|w| allowed(&w.key));
+            let target_row = if movement == OverviewMove::StripFirst {
+                (0..layout.strips.len()).find(|&row| row_has_allowed(row))?
+            } else {
+                (0..layout.strips.len())
+                    .rev()
+                    .find(|&row| row_has_allowed(row))?
+            };
+            if target_row == from_row {
+                return None;
+            }
+            let strip = &layout.strips[target_row];
+            let key = strip
+                .windows
+                .iter()
+                .filter(|w| allowed(&w.key))
+                .min_by(|a, b| {
+                    let (ax, ay) = shown_centre(strip, a);
+                    let (bx, by) = shown_centre(strip, b);
+                    (ax - here.0)
+                        .abs()
+                        .total_cmp(&(bx - here.0).abs())
+                        .then_with(|| (ay - here.1).abs().total_cmp(&(by - here.1).abs()))
+                })?
+                .key
+                .clone();
+            Some((from_display, target_row, key))
+        }
+    }
+}
+
+fn display_step_key(from: Rect, candidate: Rect, direction: Direction) -> (bool, f64, f64) {
+    let (fx, fy) = from.centre();
+    let (cx, cy) = candidate.centre();
+    match direction {
+        Direction::Left | Direction::Right => {
+            let y_overlap =
+                (from.y + from.h).min(candidate.y + candidate.h) - from.y.max(candidate.y) > 0.0;
+            (!y_overlap, (cx - fx).abs(), (cy - fy).abs())
+        }
+        Direction::Up | Direction::Down => {
+            let x_overlap =
+                (from.x + from.w).min(candidate.x + candidate.w) - from.x.max(candidate.x) > 0.0;
+            (!x_overlap, (cy - fy).abs(), (cx - fx).abs())
+        }
+    }
+}
+
+/// First card landed on when crossing into `layout` from `direction`.
+fn entry_window<K: Clone>(
+    layout: &DisplayLayout<K>,
+    direction: Direction,
+    allowed: &impl Fn(&K) -> bool,
+) -> Option<(usize, K)> {
+    let row_has_allowed = |row: usize| layout.strips[row].windows.iter().any(|w| allowed(&w.key));
+    let row = match direction {
+        Direction::Left | Direction::Right => {
+            let anchor = shown_middle_row(layout)
+                .or_else(|| layout.strips.iter().position(|s| s.active))
+                .unwrap_or(0);
+            (0..layout.strips.len())
+                .filter(|&row| row_has_allowed(row))
+                .min_by_key(|&row| row.abs_diff(anchor))?
+        }
+        Direction::Down => (0..layout.strips.len()).find(|&row| row_has_allowed(row))?,
+        Direction::Up => (0..layout.strips.len())
+            .rev()
+            .find(|&row| row_has_allowed(row))?,
+    };
+    let strip = &layout.strips[row];
+    let middle_x = layout.size.0 / 2.0;
+    let key = strip
+        .windows
+        .iter()
+        .filter(|w| allowed(&w.key))
+        .min_by(|a, b| {
+            let (ax, ay) = shown_centre(strip, a);
+            let (bx, by) = shown_centre(strip, b);
+            match direction {
+                Direction::Right => ax.total_cmp(&bx).then_with(|| ay.total_cmp(&by)),
+                Direction::Left => bx.total_cmp(&ax).then_with(|| ay.total_cmp(&by)),
+                Direction::Up | Direction::Down => (ax - middle_x)
+                    .abs()
+                    .total_cmp(&(bx - middle_x).abs())
+                    .then_with(|| ay.total_cmp(&by)),
+            }
+        })?
+        .key
+        .clone();
+    Some((row, key))
+}
+
+fn middle_row_at<K>(layout: &DisplayLayout<K>, scroll: f64) -> Option<usize> {
     let (top, bottom) = layout.margins;
-    let middle = top + (layout.size.1 - top - bottom) / 2.0 + layout.scroll;
+    let middle = top + (layout.size.1 - top - bottom) / 2.0 + scroll;
     let distance = |s: &StripPlacement<K>| (s.viewport_overview.centre().1 - middle).abs();
     layout
         .strips
@@ -478,6 +963,18 @@ pub fn middle_row<K>(layout: &DisplayLayout<K>) -> Option<usize> {
         .enumerate()
         .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
         .map(|(row, _)| row)
+}
+
+/// The row whose strip sits nearest the middle of the screen at the
+/// committed manual scroll: the one the overview closes into without a pick.
+pub fn middle_row<K>(layout: &DisplayLayout<K>) -> Option<usize> {
+    middle_row_at(layout, layout.scroll)
+}
+
+/// The row whose strip currently sits nearest the middle of the screen,
+/// accounting for keyboard-driven preview scroll (`view_scroll`).
+pub fn shown_middle_row<K>(layout: &DisplayLayout<K>) -> Option<usize> {
+    middle_row_at(layout, layout.shown_scroll())
 }
 
 /// Whether two layouts put everything in the same place (within half a
@@ -533,7 +1030,7 @@ pub fn hit_test<K: Clone>(layout: &DisplayLayout<K>, x: f64, y: f64) -> Hit<K> {
             key: window.key.clone(),
         };
     }
-    let y = y + layout.scroll;
+    let y = y + layout.shown_scroll();
     layout
         .strips
         .iter()
@@ -543,7 +1040,7 @@ pub fn hit_test<K: Clone>(layout: &DisplayLayout<K>, x: f64, y: f64) -> Hit<K> {
                 .windows
                 .iter()
                 .rev()
-                .find(|w| w.overview.contains(x - strip.pan, y))
+                .find(|w| w.overview.contains(x - strip.shown_pan(), y))
                 .map_or(
                     Hit::Strip {
                         virtual_index: strip.virtual_index,
@@ -558,11 +1055,11 @@ pub fn hit_test<K: Clone>(layout: &DisplayLayout<K>, x: f64, y: f64) -> Hit<K> {
 
 /// Windows whose card is on screen (or within `margin` of it, so cards just
 /// scrolled away don't stop and restart) once the overview is fully open,
-/// given the current scroll and pans.
+/// given the current displayed scroll and pans.
 pub fn visible_windows<K>(layout: &DisplayLayout<K>, margin: f64) -> Vec<i32> {
     let screen = Rect::new(
         -margin,
-        layout.scroll - margin,
+        layout.shown_scroll() - margin,
         layout.size.0 + 2.0 * margin,
         layout.size.1 + 2.0 * margin,
     );
@@ -570,10 +1067,11 @@ pub fn visible_windows<K>(layout: &DisplayLayout<K>, margin: f64) -> Vec<i32> {
         .strips
         .iter()
         .flat_map(|strip| {
+            let pan = strip.shown_pan();
             strip
                 .windows
                 .iter()
-                .filter(move |w| w.overview.offset(strip.pan, 0.0).intersects(&screen))
+                .filter(move |w| w.overview.offset(pan, 0.0).intersects(&screen))
         })
         .chain(&layout.floating)
         .map(|w| w.window_id)
@@ -594,6 +1092,7 @@ pub fn reanchor<K: Clone + PartialEq>(
     layout: &mut DisplayLayout<K>,
     virtual_index: u32,
     focus: Option<&K>,
+    picked: bool,
 ) {
     let Some(anchor) = layout
         .strips
@@ -602,22 +1101,23 @@ pub fn reanchor<K: Clone + PartialEq>(
     else {
         return;
     };
-    let height = layout.size.1;
+    let (width, height) = layout.size;
     let work_area = layout.work_area;
     let scale = layout.scale.max(f64::EPSILON);
+    let center = picked && layout.auto_center;
     for (row, strip) in layout.strips.iter_mut().enumerate() {
         let row_offset = (row as f64 - anchor as f64) * height;
         let was_active = strip.active;
         strip.active = row == anchor;
-        strip.viewport_rest = Rect::new(0.0, row_offset, layout.size.0, height);
-        // What the user panned to is where the strip is left.
-        let pan = strip.pan / scale;
+        strip.viewport_rest = Rect::new(0.0, row_offset, width, height);
+        // What the user manually panned to is where the strip is left;
+        // keyboard-only centering is visual preview and is not committed.
+        let picked_row = picked && strip.active;
+        let pan = strip.committed_pan(picked_row) / scale;
         let shift = if strip.active {
-            focus
-                .and_then(|key| strip.windows.iter().find(|w| &w.key == key))
-                .map_or(0.0, |w| {
-                    exposing_shift(&w.layout.offset(pan, 0.0), work_area)
-                })
+            focus.map_or(0.0, |key| {
+                strip.focus_shift_points(key, scale, work_area, width, picked_row, center)
+            })
         } else {
             0.0
         };
@@ -630,6 +1130,16 @@ pub fn reanchor<K: Clone + PartialEq>(
             }
         }
     }
+}
+
+/// Horizontal shift that centres `frame` on a display of width
+/// `display_width`, clamped to `area` (mirroring `reshuffle_layout_strip`).
+pub fn centering_shift(frame: &Rect, display_width: f64, area: (f64, f64)) -> f64 {
+    let (left, right) = area;
+    let desired = display_width / 2.0 - frame.w / 2.0;
+    let far = right - frame.w;
+    let (min, max) = (left.min(far), left.max(far));
+    desired.clamp(min, max) - frame.x
 }
 
 /// Horizontal shift that brings `frame` inside `area`, moving only by what
@@ -806,6 +1316,309 @@ mod tests {
         ]
     }
 
+    /// Three rows: one window, three side by side, two side by side.
+    fn grid() -> DisplayLayout<u32> {
+        let row = |index: u32, active: bool, keys: &[u32]| StripInput {
+            virtual_index: index,
+            active,
+            windows: keys
+                .iter()
+                .zip(0..)
+                .map(|(&key, i)| window(key, f64::from(i) * 800.0, None))
+                .collect(),
+        };
+        let strips = [
+            row(0, false, &[1]),
+            row(1, true, &[2, 3, 4]),
+            row(2, false, &[5, 6]),
+        ];
+        layout_display(SIZE, &strips, &[], 1.0, &Metrics::default())
+    }
+
+    #[test]
+    fn arrows_follow_the_cards_on_screen() {
+        let layout = grid();
+        let all = |_: &u32| true;
+        let go = |from, direction| neighbour(&layout, &from, direction, all).map(|(_, k)| k);
+        assert_eq!(go(3, Direction::Right), Some(4));
+        assert_eq!(go(3, Direction::Left), Some(2));
+        assert_eq!(go(4, Direction::Right), None, "stops at the row's end");
+        assert_eq!(go(3, Direction::Up), Some(1));
+        assert_eq!(go(1, Direction::Down), Some(2), "the closest card below");
+        assert_eq!(go(4, Direction::Down), Some(6));
+        assert_eq!(go(5, Direction::Down), None);
+    }
+
+    #[test]
+    fn arrows_skip_windows_that_are_not_allowed() {
+        let layout = grid();
+        let matches = |k: &u32| [2, 4, 6].contains(k);
+        let go = |from, direction| neighbour(&layout, &from, direction, matches).map(|(_, k)| k);
+        assert_eq!(go(2, Direction::Right), Some(4), "jumps over 3");
+        // Row 0 has no match: up from row 1 finds nothing.
+        assert_eq!(go(2, Direction::Up), None);
+        // Down skips to the nearest match in the next row.
+        assert_eq!(go(2, Direction::Down), Some(6));
+    }
+
+    #[test]
+    fn up_and_down_walk_a_stacked_column_first() {
+        let stacked = |key, y| WindowInput {
+            layout_frame: Rect::new(0.0, y, 800.0, 480.0),
+            ..window(key, 0.0, None)
+        };
+        let strips = [
+            StripInput {
+                virtual_index: 0,
+                active: false,
+                windows: vec![window(1, 0.0, None)],
+            },
+            StripInput {
+                virtual_index: 1,
+                active: true,
+                windows: vec![stacked(2, 30.0), stacked(3, 520.0), window(4, 800.0, None)],
+            },
+        ];
+        let layout = layout_display(SIZE, &strips, &[], 1.0, &Metrics::default());
+        let all = |_: &u32| true;
+        let go = |from, direction| neighbour(&layout, &from, direction, all).map(|(_, k)| k);
+        assert_eq!(go(2, Direction::Down), Some(3));
+        assert_eq!(go(3, Direction::Up), Some(2));
+        assert_eq!(
+            go(2, Direction::Up),
+            Some(1),
+            "top of the stack: the row above"
+        );
+        assert_eq!(
+            go(4, Direction::Up),
+            Some(1),
+            "not into the stack beside it"
+        );
+    }
+
+    #[test]
+    fn focus_commands_are_overview_moves() {
+        use crate::commands::{Direction as Towards, Operation};
+        let moved = |op| overview_move(&op);
+        assert_eq!(
+            moved(Operation::Focus(Towards::West)),
+            Some(OverviewMove::Step(Direction::Left))
+        );
+        assert_eq!(
+            moved(Operation::Focus(Towards::South)),
+            Some(OverviewMove::Step(Direction::Down))
+        );
+        assert_eq!(
+            moved(Operation::Focus(Towards::First)),
+            Some(OverviewMove::RowFirst)
+        );
+        assert_eq!(
+            moved(Operation::Focus(Towards::Last)),
+            Some(OverviewMove::RowLast)
+        );
+        assert_eq!(moved(Operation::Focus(Towards::Nth(0))), None);
+        assert_eq!(
+            moved(Operation::Virtual(Towards::North)),
+            Some(OverviewMove::Step(Direction::Up))
+        );
+        assert_eq!(
+            moved(Operation::Virtual(Towards::West)),
+            Some(OverviewMove::Step(Direction::Up))
+        );
+        assert_eq!(
+            moved(Operation::Virtual(Towards::East)),
+            Some(OverviewMove::Step(Direction::Down))
+        );
+        assert_eq!(
+            moved(Operation::Virtual(Towards::First)),
+            Some(OverviewMove::StripFirst)
+        );
+        assert_eq!(
+            moved(Operation::Virtual(Towards::Last)),
+            Some(OverviewMove::StripLast)
+        );
+        assert_eq!(moved(Operation::Virtual(Towards::Nth(0))), None);
+        assert_eq!(moved(Operation::VirtualNumber(0)), None);
+        assert_eq!(
+            moved(Operation::FocusOrVirtual(Towards::South)),
+            Some(OverviewMove::Step(Direction::Down))
+        );
+        assert_eq!(moved(Operation::Swap(Towards::West)), None);
+    }
+
+    #[test]
+    fn first_and_last_jumps_cover_rows_strips_stacks_and_search_filters() {
+        let stacked = |key, x, y| WindowInput {
+            layout_frame: Rect::new(x, y, 600.0, 480.0),
+            ..window(key, x, None)
+        };
+        let strips = [
+            StripInput {
+                virtual_index: 0,
+                active: false,
+                windows: vec![window(1, 0.0, None), window(2, 800.0, None)],
+            },
+            StripInput {
+                virtual_index: 1,
+                active: true,
+                windows: vec![
+                    stacked(3, 0.0, 30.0),
+                    stacked(4, 0.0, 520.0),
+                    window(5, 600.0, None),
+                    stacked(6, 1400.0, 30.0),
+                    stacked(7, 1400.0, 520.0),
+                ],
+            },
+            StripInput {
+                virtual_index: 2,
+                active: false,
+                windows: vec![window(8, 0.0, None), window(9, 1400.0, None)],
+            },
+        ];
+        let layout = layout_display(SIZE, &strips, &[], 1.0, &Metrics::default());
+        let displays = [(Rect::new(0.0, 0.0, SIZE.0, SIZE.1), &layout)];
+        let all = |_: &u32| true;
+
+        // Focus First / Last land on the top window of the leftmost / rightmost column.
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::RowFirst, all),
+            Some((0, 1, 3))
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::RowLast, all),
+            Some((0, 1, 6))
+        );
+        // Under a search filter, jumps land on the first / last matching card in the row.
+        let matching = |k: &u32| [4, 5, 7, 8].contains(k);
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::RowFirst, matching),
+            Some((0, 1, 4))
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::RowLast, matching),
+            Some((0, 1, 7))
+        );
+
+        // Virtual First / Last jump to the first / last row and pick the horizontally closest card.
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &6, OverviewMove::StripFirst, all),
+            Some((0, 0, 2))
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &6, OverviewMove::StripLast, all),
+            Some((0, 2, 9))
+        );
+        // Already on the first / last allowed row returns None.
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &2, OverviewMove::StripFirst, all),
+            None
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &9, OverviewMove::StripLast, all),
+            None
+        );
+        // With a search filter excluding row 0, StripFirst stays on row 1 -> None.
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::StripFirst, matching),
+            None
+        );
+        assert_eq!(
+            navigate_across_displays(&displays, 0, &5, OverviewMove::StripLast, matching),
+            Some((0, 2, 8))
+        );
+    }
+
+    #[test]
+    fn center_window_centres_narrow_and_edge_cards_without_mutating_committed_offsets() {
+        let strips = [
+            StripInput {
+                virtual_index: 0,
+                active: true,
+                // Narrow strip (800pt total on a 1600pt display): pan_range is (0, 0).
+                windows: vec![window(1, 0.0, None)],
+            },
+            StripInput {
+                virtual_index: 1,
+                active: false,
+                // Wide strip: 3 windows of 800pt = 2400pt.
+                windows: vec![
+                    window(2, 0.0, None),
+                    window(3, 800.0, None),
+                    window(4, 1600.0, None),
+                ],
+            },
+        ];
+        let mut layout = layout_display(SIZE, &strips, &[], 1.0, &Metrics::default());
+
+        // Narrow strip: pan_by cannot move it, yet center_window centres card 1 visually.
+        assert!(!layout.pan_by(0, 100.0));
+        assert!(layout.center_window(&1));
+        let narrow = &layout.strips[0];
+        let card1_centre = narrow.windows[0].overview.centre().0 + narrow.shown_pan();
+        assert!((card1_centre - narrow.viewport_overview.centre().0).abs() < 1e-6);
+        assert_eq!(narrow.pan, 0.0, "manual pan stays untouched");
+        assert_eq!(layout.pan_points(0), 0.0);
+
+        // Hit-testing follows the centred visual position.
+        let card1_x = narrow.windows[0].overview.x + narrow.shown_pan() + 5.0;
+        let card1_y = narrow.windows[0].overview.y - layout.shown_scroll() + 5.0;
+        assert_eq!(
+            hit_test(&layout, card1_x, card1_y),
+            Hit::Window {
+                key: 1,
+                virtual_index: 0,
+            }
+        );
+
+        // Centering a card on row 1 scrolls visually to row 1 and centres card 4 horizontally,
+        // without changing committed `scroll` (`middle_row` still reports row 0).
+        assert!(layout.center_window(&4));
+        assert_eq!(middle_row(&layout), Some(0));
+        assert_eq!(shown_middle_row(&layout), Some(1));
+        let wide = &layout.strips[1];
+        let card4_centre = wide.windows[2].overview.centre().0 + wide.shown_pan();
+        assert!((card4_centre - wide.viewport_overview.centre().0).abs() < 1e-6);
+        assert_eq!(wide.pan, 0.0);
+
+        // Re-centering an already centred card is a no-op.
+        assert!(!layout.center_window(&4));
+
+        // Reanchoring a picked card on row 1 lands at normal edge-clamped rest frame,
+        // not the off-edge visual preview pan.
+        let mut picked_layout = layout.clone();
+        reanchor(&mut picked_layout, 1, Some(&4), true);
+        assert!((picked_layout.strips[1].windows[2].rest.x - 800.0).abs() < 1e-6);
+
+        // Reanchoring with auto_center = true centres the picked card on close even
+        // when the user had previously trackpad-panned before keyboard centering.
+        let mut auto_layout = layout.clone();
+        auto_layout.auto_center = true;
+        auto_layout.strips[1].pan = -100.0;
+        reanchor(&mut auto_layout, 1, Some(&4), true);
+        assert!((auto_layout.strips[1].windows[2].rest.x - 400.0).abs() < 1e-6);
+
+        // Manual trackpad pan after keyboard centering adopts valid pan bounds and clears view_pan.
+        assert!(!layout.pan_by(0, -10.0), "narrow strip stays put on scroll");
+        assert!(layout.strips[0].view_pan.is_some());
+        assert!(layout.pan_by(1, 20.0));
+        assert!(layout.strips[1].view_pan.is_none());
+    }
+
+    #[test]
+    fn arrows_follow_a_panned_row() {
+        let mut layout = grid();
+        // Pan row 1 so its first card sits right of where row 2's second is.
+        let row = 1;
+        let shift =
+            layout.strips[2].windows[1].overview.x - layout.strips[row].windows[0].overview.x;
+        layout.strips[row].pan = shift + 10.0;
+        let all = |_: &u32| true;
+        assert_eq!(
+            neighbour(&layout, &2, Direction::Down, all).map(|(_, k)| k),
+            Some(6)
+        );
+    }
+
     #[test]
     fn rect_overlap() {
         let a = Rect::new(0.0, 0.0, 50.0, 50.0);
@@ -936,7 +1749,7 @@ mod tests {
     #[test]
     fn reanchor_moves_target_row_to_full_screen() {
         let mut layout = layout_strips(&strips());
-        reanchor(&mut layout, 0, None);
+        reanchor(&mut layout, 0, None, false);
         let target = &layout.strips[0];
         assert!(target.active);
         assert_eq!(target.viewport_rest, Rect::new(0.0, 0.0, SIZE.0, SIZE.1));
@@ -1096,7 +1909,7 @@ mod tests {
     fn picking_an_offscreen_card_in_the_open_row_lands_on_the_scrolled_strip() {
         let mut layout = layout_strips(&strips());
         // Window 3 sits at 1700..2500, past the right edge of a 1600 display.
-        reanchor(&mut layout, 1, Some(&3));
+        reanchor(&mut layout, 1, Some(&3), true);
         let row = &layout.strips[1];
         assert!(row.active);
         // Paneru scrolls the strip left by the overhang (900).
@@ -1106,9 +1919,25 @@ mod tests {
     }
 
     #[test]
+    fn picking_a_card_with_auto_center_centres_unless_manually_panned() {
+        let mut layout = layout_strips(&strips());
+        layout.auto_center = true;
+        // Window 3 is 800pt wide on a 1600pt display: centred at x = 400.
+        reanchor(&mut layout, 1, Some(&3), true);
+        assert!((layout.strips[1].windows[1].rest.x - 400.0).abs() < 1e-6);
+
+        // Once the user manually panned the row, preserve edge-snap from pan.
+        let mut panned = layout_strips(&strips());
+        panned.auto_center = true;
+        assert!(panned.pan_by(1, -200.0));
+        reanchor(&mut panned, 1, Some(&3), true);
+        assert!((panned.strips[1].windows[1].rest.x - 800.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn picking_a_visible_card_in_the_open_row_keeps_the_real_frames() {
         let mut layout = layout_strips(&strips());
-        reanchor(&mut layout, 1, Some(&2));
+        reanchor(&mut layout, 1, Some(&2), true);
         let row = &layout.strips[1];
         assert_eq!(row.windows[0].rest, Rect::new(0.0, 30.0, 800.0, 970.0));
         // The parked sliver stays parked.
@@ -1120,7 +1949,7 @@ mod tests {
         let mut rows = strips();
         rows[0].windows = vec![window(1, 0.0, None), window(4, -1200.0, None)];
         let mut layout = layout_strips(&rows);
-        reanchor(&mut layout, 0, Some(&4));
+        reanchor(&mut layout, 0, Some(&4), true);
         let (target, other) = (&layout.strips[0], &layout.strips[1]);
         assert!(target.active && !other.active);
         assert!((target.windows[1].rest.x - 0.0).abs() < 1e-6);
@@ -1134,7 +1963,7 @@ mod tests {
     fn exposing_respects_the_work_area() {
         let mut layout = layout_strips(&strips());
         layout.work_area = (8.0, 1592.0);
-        reanchor(&mut layout, 1, Some(&3));
+        reanchor(&mut layout, 1, Some(&3), true);
         assert!((layout.strips[1].windows[1].rest.x - 792.0).abs() < 1e-6);
     }
 
@@ -1197,9 +2026,69 @@ mod tests {
         );
 
         // Switching virtual rows leaves floating rest frames untouched on screen.
-        reanchor(&mut layout, 0, None);
+        reanchor(&mut layout, 0, None, false);
         assert_eq!(layout.floating[0].rest, float_a);
         assert_eq!(layout.floating[1].rest, float_b);
+    }
+
+    #[test]
+    fn arrows_cross_between_adjacent_displays_horizontally_and_vertically() {
+        let left_layout = layout_strips(&[StripInput {
+            virtual_index: 0,
+            active: true,
+            windows: vec![window(1, 0.0, None), window(2, 800.0, None)],
+        }]);
+        let right_layout = layout_strips(&[
+            StripInput {
+                virtual_index: 0,
+                active: false,
+                windows: vec![window(10, 0.0, None)],
+            },
+            StripInput {
+                virtual_index: 1,
+                active: true,
+                windows: vec![window(3, 0.0, None), window(4, 800.0, None)],
+            },
+        ]);
+        let displays = [
+            (Rect::new(0.0, 0.0, SIZE.0, SIZE.1), &left_layout),
+            (Rect::new(SIZE.0, 0.0, SIZE.0, SIZE.1), &right_layout),
+        ];
+        let all = |_: &u32| true;
+        // Right from rightmost card on left display crosses to leftmost card of right display's active/middle row.
+        assert_eq!(
+            neighbour_across_displays(&displays, 0, &2, Direction::Right, all),
+            Some((1, 1, 3))
+        );
+        // Symmetric step back left lands on rightmost card of left display.
+        assert_eq!(
+            neighbour_across_displays(&displays, 1, &3, Direction::Left, all),
+            Some((0, 0, 2))
+        );
+        // Respects search filter across displays.
+        assert_eq!(
+            neighbour_across_displays(&displays, 0, &2, Direction::Right, |k| *k == 10),
+            Some((1, 0, 10))
+        );
+        // No display past the outer edge.
+        assert_eq!(
+            neighbour_across_displays(&displays, 0, &1, Direction::Left, all),
+            None
+        );
+
+        // Vertically stacked displays: Down crosses into topmost row, Up crosses into bottommost row.
+        let stacked_displays = [
+            (Rect::new(0.0, 0.0, SIZE.0, SIZE.1), &left_layout),
+            (Rect::new(0.0, SIZE.1, SIZE.0, SIZE.1), &right_layout),
+        ];
+        assert_eq!(
+            neighbour_across_displays(&stacked_displays, 0, &1, Direction::Down, all),
+            Some((1, 0, 10))
+        );
+        assert_eq!(
+            neighbour_across_displays(&stacked_displays, 1, &10, Direction::Up, all),
+            Some((0, 0, 1))
+        );
     }
 
     #[test]

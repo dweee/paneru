@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{AllocAnyThread, MainThreadMarker, class, msg_send};
-use objc2_app_kit::{NSImage, NSScreen};
+use objc2_app_kit::{NSImage, NSRunningApplication, NSScreen};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGImage, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
@@ -99,11 +99,10 @@ fn cg_image(image: &NSImage) -> Option<CFRetained<CGImage>> {
     std::ptr::NonNull::new(raw).map(|ptr| unsafe { CFRetained::retain(ptr) })
 }
 
-/// The desktop picture file of display `display_id`, if it has one (a
-/// solid colour or a dynamic wallpaper may not).
-pub(super) fn desktop_picture(mtm: MainThreadMarker, display_id: u32) -> Option<String> {
+/// The `NSScreen` of display `display_id` (a `CGDirectDisplayID`).
+pub(super) fn ns_screen(mtm: MainThreadMarker, display_id: u32) -> Option<Retained<NSScreen>> {
     let key = ns_string!("NSScreenNumber");
-    let screen = NSScreen::screens(mtm).into_iter().find(|screen| {
+    NSScreen::screens(mtm).into_iter().find(|screen| {
         let description = screen.deviceDescription();
         let number: Option<Retained<AnyObject>> =
             unsafe { msg_send![&*description, objectForKey: key] };
@@ -111,7 +110,13 @@ pub(super) fn desktop_picture(mtm: MainThreadMarker, display_id: u32) -> Option<
             let id: u32 = unsafe { msg_send![&*n, unsignedIntValue] };
             id == display_id
         })
-    })?;
+    })
+}
+
+/// The desktop picture file of display `display_id`, if it has one (a
+/// solid colour or a dynamic wallpaper may not).
+pub(super) fn desktop_picture(mtm: MainThreadMarker, display_id: u32) -> Option<String> {
+    let screen = ns_screen(mtm, display_id)?;
     let workspace: Retained<AnyObject> = unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] };
     let url: Option<Retained<AnyObject>> =
         unsafe { msg_send![&*workspace, desktopImageURLForScreen: &*screen] };
@@ -259,6 +264,13 @@ fn number(object: &AnyObject) -> f64 {
     unsafe { msg_send![object, doubleValue] }
 }
 
+fn dock_pid() -> Option<Pid> {
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(ns_string!("com.apple.dock"))
+        .iter()
+        .next()
+        .map(|running| running.processIdentifier())
+}
+
 pub fn window_server_info() -> WindowServerInfo {
     let mut info = WindowServerInfo::default();
     let Some(list) =
@@ -266,6 +278,7 @@ pub fn window_server_info() -> WindowServerInfo {
     else {
         return info;
     };
+    let dock = dock_pid();
     // SAFETY: a CFArray of CFDictionary is toll-free bridged to NSArray.
     let array = unsafe { &*(&raw const *list).cast::<NSArray<AnyObject>>() };
     for entry in array {
@@ -286,7 +299,15 @@ pub fn window_server_info() -> WindowServerInfo {
         let id = id as i32;
         let text = |key| get(&entry, key).and_then(|s| s.downcast::<NSString>().ok());
         let owner = text(ns_string!("kCGWindowOwnerName"));
-        if owner.as_deref() == Some(ns_string!("Dock"))
+        let owner_pid = get(&entry, ns_string!("kCGWindowOwnerPID")).map(|n| {
+            #[allow(clippy::cast_possible_truncation)]
+            let pid = number(&n) as Pid;
+            pid
+        });
+        // `kCGWindowOwnerName` is localized (e.g. "程序坞" in zh-CN), so match Dock by bundle-ID PID.
+        let is_dock = dock.is_some_and(|pid| owner_pid == Some(pid))
+            || owner.as_deref() == Some(ns_string!("Dock"));
+        if is_dock
             && text(ns_string!("kCGWindowName")).is_some_and(|name| unsafe {
                 msg_send![&*name, hasPrefix: ns_string!("Wallpaper-")]
             })

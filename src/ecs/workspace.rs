@@ -20,7 +20,8 @@ use tracing::{Level, debug, error, instrument, warn};
 
 use super::{ActiveDisplayMarker, SpawnWindowTrigger};
 use crate::commands::{
-    Direction, MoveFocus, Operation, filter_window_operations, get_window_in_direction,
+    Direction, MoveFocus, Operation, WindowCommands, filter_window_operations,
+    get_window_in_direction,
 };
 use crate::config::Config;
 use crate::ecs::drag::{ColumnInTransit, WindowDrag};
@@ -29,6 +30,7 @@ use crate::ecs::layout::{
     LayoutStrip, PARKED_STRIP_SLIVER, compensate_left_removal, origin_exposing,
     remove_left_column_width,
 };
+use crate::ecs::overview::OverviewInput;
 use crate::ecs::params::{ActiveDisplay, WindowCtx, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, Initializing, ManualStripOffset,
@@ -146,7 +148,8 @@ impl Plugin for WorkspaceEventsPlugin {
         app.add_systems(
             PreUpdate,
             (switch_virtual_workspace_bind, move_virtual_workspace_bind)
-                .in_set(super::PreUpdateSet::Dispatch),
+                .in_set(super::PreUpdateSet::Dispatch)
+                .after(OverviewInput),
         );
         app.add_systems(
             PreUpdate,
@@ -1567,7 +1570,7 @@ fn mid_strip_slot(
 #[allow(clippy::too_many_lines)]
 #[instrument(level = Level::DEBUG, skip_all)]
 fn switch_virtual_workspace_bind(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
     workspaces: Query<(Entity, &LayoutStrip, Has<ActiveWorkspaceMarker>)>,
@@ -1711,7 +1714,7 @@ fn switch_virtual_workspace_bind(
 /// numbered targets always may create, row 0 included.
 #[instrument(level = Level::DEBUG, skip_all)]
 fn move_virtual_workspace_bind(
-    mut messages: MessageReader<Event>,
+    mut messages: WindowCommands,
     windows: Windows,
     active_display: ActiveDisplay,
     workspaces: Query<(Entity, &LayoutStrip, Has<ActiveWorkspaceMarker>)>,

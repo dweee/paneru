@@ -780,20 +780,50 @@ pub enum DockPosition {
 #[derive(Component)]
 pub struct VerifyWindowPosition {
     remaining: u8,
+    /// Frames to let pass before the first check.
+    wait: u8,
 }
 
 impl Default for VerifyWindowPosition {
     fn default() -> Self {
-        Self { remaining: 3 }
+        Self {
+            remaining: 3,
+            wait: 0,
+        }
     }
 }
 
 impl VerifyWindowPosition {
+    /// For a window its strip has just finished carrying: the layout writes
+    /// the window's last position on the next frame, so that is checked.
+    pub fn after_slide() -> Self {
+        Self {
+            wait: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Whether it is still to wait, counting the frame.
+    pub fn waiting(&mut self) -> bool {
+        let waiting = self.wait > 0;
+        self.wait = self.wait.saturating_sub(1);
+        waiting
+    }
+
     pub fn tick(&mut self) -> bool {
         self.remaining = self.remaining.saturating_sub(1);
         self.remaining == 0
     }
 }
+
+/// Remembers an escaped origin where bounded re-park verification gave up
+/// without moving the window back (e.g. an app refusing AX position writes),
+/// so repeated `WindowMoved` echoes at that same coordinate do not restart
+/// verification in a loop. Cleared on convergence, display refresh, un-parking,
+/// or when the window becomes unmanaged, and automatically cleaned up when the
+/// entity is despawned.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReparkSuppressed(pub Origin);
 
 /// Marker attached to windows after a display change so [`focus::fix_window_size_on_focus`]
 /// re-reads their OS frame once when focused instead of polling AX on every focus change.
@@ -1037,6 +1067,30 @@ fn autorelease_runner(mut app: BevyApp) -> bevy::app::AppExit {
     }
 }
 
+/// Runs every schedule inline rather than fanning systems out across the task
+/// pool: the task-pool handoff measured ~45% of main-thread time against
+/// ~16% actually spent on accessibility calls, dropping to ~10% once
+/// inlined. The expensive systems here all take `&mut Window` or `NonSend`
+/// `AppKit` state and are already mutually exclusive, so the fan-out bought
+/// little; genuine parallelism (`par_iter_mut`) still goes through
+/// `ComputeTaskPool` directly.
+///
+/// The test harness calls this too, so tests run systems as the daemon does.
+pub(crate) fn run_schedules_inline(app: &mut BevyApp) {
+    for label in [
+        Startup.intern(),
+        First.intern(),
+        PreUpdate.intern(),
+        Update.intern(),
+        PostUpdate.intern(),
+        Last.intern(),
+    ] {
+        app.edit_schedule(label, |schedule| {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        });
+    }
+}
+
 /// Strips unused Bevy schedules (`RunFixedMainLoop`, `SpawnScene`) from
 /// `MainScheduleOrder` and restores per-frame `MessageRegistry` flushing.
 ///
@@ -1130,24 +1184,7 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
 
     strip_unused_schedules(&mut app);
 
-    // Run every schedule inline rather than fanning systems out across the task
-    // pool: the task-pool handoff measured ~45% of main-thread time against
-    // ~16% actually spent on accessibility calls, dropping to ~10% once
-    // inlined. The expensive systems here all take `&mut Window` or `NonSend`
-    // AppKit state and are already mutually exclusive, so the fan-out bought
-    // little; genuine parallelism (`par_iter_mut`) still goes through
-    // `ComputeTaskPool` directly.
-    for label in [
-        First.intern(),
-        PreUpdate.intern(),
-        Update.intern(),
-        PostUpdate.intern(),
-        Last.intern(),
-    ] {
-        app.edit_schedule(label, |schedule| {
-            schedule.set_executor(SingleThreadedExecutor::new());
-        });
-    }
+    run_schedules_inline(&mut app);
 
     app.set_runner(autorelease_runner);
 

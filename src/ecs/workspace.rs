@@ -34,8 +34,9 @@ use crate::ecs::overview::OverviewInput;
 use crate::ecs::params::{ActiveDisplay, WindowCtx, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, Initializing, ManualStripOffset,
-    NativeFullscreenMarker, PendingDestroyCheck, Position, RaiseWindow, RepositionMarker,
-    Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged,
+    NativeFullscreenMarker, PendingDestroyCheck, Position, RaiseWindow, ReparkSuppressed,
+    RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt,
+    Timeout, Unmanaged,
 };
 use crate::errors::Result;
 use crate::events::{DestroySource, Event};
@@ -106,6 +107,14 @@ type PopupStrips<'w, 's> = Query<
         Has<SelectedVirtualMarker>,
         Has<RestoredActivation>,
     ),
+>;
+
+/// Non-restore workspace activations observed during a `SessionRestore` grace window.
+type UserActivatedStrips<'w, 's> = Populated<
+    'w,
+    's,
+    (Entity, &'static LayoutStrip),
+    (Added<ActiveWorkspaceMarker>, Without<RestoredActivation>),
 >;
 
 /// Strips whose layout changed this tick, along with whether they are shown.
@@ -181,7 +190,12 @@ impl Plugin for WorkspaceEventsPlugin {
         );
         app.add_systems(
             Update,
-            show_active_workspace.in_set(super::UpdateSet::Workspace),
+            (
+                show_active_workspace,
+                record_user_workspace_activation
+                    .run_if(resource_exists::<super::restore::SessionRestore>),
+            )
+                .in_set(super::UpdateSet::Workspace),
         );
         app.add_systems(
             PostUpdate,
@@ -1813,6 +1827,22 @@ fn column_closest_to_center(
         .map(|(candidate, _)| candidate)
 }
 
+fn record_user_workspace_activation(
+    activated: UserActivatedStrips,
+    strips: Query<(Entity, &LayoutStrip)>,
+    mut session: ResMut<super::restore::SessionRestore>,
+) {
+    for (entity, strip) in &activated {
+        let workspace_id = strip.id();
+        if strips
+            .iter()
+            .any(|(other, other_strip)| other != entity && other_strip.id() == workspace_id)
+        {
+            session.mark_workspace_activated(workspace_id);
+        }
+    }
+}
+
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn show_active_workspace(
     activated: Single<Entity, Added<ActiveWorkspaceMarker>>,
@@ -1882,6 +1912,11 @@ pub(crate) fn show_active_workspace(
     if let Some(PreviousStripPosition { origin, focus }) = previous_position {
         if let Ok(mut entity_commands) = commands.get_entity(*activated) {
             entity_commands.try_remove::<PreviousStripPosition>();
+        }
+        for window_entity in strip.all_windows() {
+            if let Ok(mut entity_commands) = commands.get_entity(window_entity) {
+                entity_commands.try_remove::<ReparkSuppressed>();
+            }
         }
 
         // A window of this strip already holding focus is what activated it in

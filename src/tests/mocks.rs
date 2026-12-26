@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use bevy::prelude::*;
 use objc2_core_foundation::CGPoint;
@@ -25,6 +26,13 @@ pub(crate) struct MockAppData {
     pub(crate) focused_window_id: Option<WinID>,
     pub(crate) is_frontmost: bool,
     pub(crate) connection: Option<crate::platform::ConnID>,
+    /// The app's main thread is stuck, so accessibility calls to it time out.
+    pub(crate) unresponsive: bool,
+    /// Overrides the worker-thread probe answer when set (e.g. `Some(true)` to
+    /// model an app that answers `kAXRoleAttribute` while `observe()` still times out).
+    pub(crate) probe_answers: Option<bool>,
+    /// Optional wall-clock delay inside `observe()` to simulate a real AX timeout stall.
+    pub(crate) observe_delay: Duration,
 }
 
 /// Data for a mocked window.
@@ -59,6 +67,10 @@ pub(crate) struct MockWindowData {
     /// display's bottom edge and rejects height growth while parked off-screen,
     /// modelling macOS WindowServer/AppKit frame constraints.
     pub(crate) clamp_height_to_display: bool,
+    /// When true, `resize()` partially clamps vertical shrinks (+50 px) if the
+    /// window currently overhangs below the active display's bottom edge,
+    /// modelling `AppKit` cross-display shrink clamping on vertical monitors.
+    pub(crate) clamp_shrink_past_display: bool,
     /// Moves still to be lost, as an app that misses a write would.
     pub(crate) drops_moves: u32,
     /// Number of `reposition()` calls that reached the OS layer (past the
@@ -95,6 +107,7 @@ impl Default for MockWindowData {
             min_width: 0,
             max_width: 0,
             clamp_height_to_display: false,
+            clamp_shrink_past_display: false,
             drops_moves: 0,
             reposition_calls: 0,
             cached_origin: None,
@@ -148,9 +161,19 @@ pub(super) struct MockStateInner {
     /// Windows raised without focus, in order, so a test can check what ends
     /// up in front of what.
     pub(super) raised: Vec<WinID>,
+    /// `(target, currently_focused)` pairs passed to `focus_without_raise`,
+    /// in order.
+    pub(super) focused_without_raise: Vec<(WinID, WinID)>,
+    /// Chronological `(window_id, op, resulting_frame)` trace of OS `resize`
+    /// and `reposition` calls.
+    pub(super) geometry_ops: Vec<(WinID, &'static str, IRect)>,
     /// How many times each app has been asked for its focused window or its
     /// window list, so a test can check who a lookup bothers.
     pub(super) app_reads: HashMap<Pid, usize>,
+    /// How many worker-thread accessibility probes were dispatched for each app.
+    pub(super) app_probes: HashMap<Pid, usize>,
+    /// How many main-thread `observe()` calls were made for each app.
+    pub(super) app_observes: HashMap<Pid, usize>,
     pub(super) next_space_id: WorkspaceId,
     pub(super) screen_locked: bool,
     pub(super) defer_desktop_ops: bool,
@@ -182,7 +205,11 @@ impl MockState {
                 unordered_windows: HashSet::new(),
                 background_tabs: HashSet::new(),
                 raised: Vec::new(),
+                focused_without_raise: Vec::new(),
+                geometry_ops: Vec::new(),
                 app_reads: HashMap::new(),
+                app_probes: HashMap::new(),
+                app_observes: HashMap::new(),
                 next_space_id: 500,
                 screen_locked: false,
                 defer_desktop_ops: false,
@@ -199,6 +226,18 @@ impl MockState {
         std::mem::take(&mut self.inner.force_write().raised)
     }
 
+    /// `(target, currently_focused)` pairs passed to `focus_without_raise`
+    /// since this was last called, in order.
+    pub fn take_focused_without_raise(&self) -> Vec<(WinID, WinID)> {
+        std::mem::take(&mut self.inner.force_write().focused_without_raise)
+    }
+
+    /// Chronological `(window_id, op, resulting_frame)` trace of OS `resize`
+    /// and `reposition` calls since this was last called.
+    pub fn take_geometry_ops(&self) -> Vec<(WinID, &'static str, IRect)> {
+        std::mem::take(&mut self.inner.force_write().geometry_ops)
+    }
+
     #[allow(dead_code)]
     pub fn set_window_unordered(&self, window_id: WinID, unordered: bool) {
         let mut inner = self.inner.force_write();
@@ -213,6 +252,26 @@ impl MockState {
     /// list since this was last called.
     pub fn take_app_reads(&self, pid: Pid) -> usize {
         self.inner.force_write().app_reads.remove(&pid).unwrap_or(0)
+    }
+
+    /// How many worker-thread accessibility probes ran for `pid` since this was
+    /// last called.
+    pub fn take_app_probes(&self, pid: Pid) -> usize {
+        self.inner
+            .force_write()
+            .app_probes
+            .remove(&pid)
+            .unwrap_or(0)
+    }
+
+    /// How many main-thread `observe()` calls ran for `pid` since this was last
+    /// called.
+    pub fn take_app_observes(&self, pid: Pid) -> usize {
+        self.inner
+            .force_write()
+            .app_observes
+            .remove(&pid)
+            .unwrap_or(0)
     }
 
     /// How many `reposition()` calls reached the OS layer for `window_id` since
@@ -260,6 +319,9 @@ impl MockState {
                 focused_window_id: None,
                 is_frontmost: true,
                 connection: Some(0),
+                unresponsive: false,
+                probe_answers: None,
+                observe_delay: Duration::ZERO,
             },
         );
     }
@@ -576,13 +638,16 @@ impl MockState {
                 .get(&inner.active_display_id)
                 .map(|d| d.bounds);
             if let Some(w) = inner.windows.get_mut(&id) {
+                if w.frame.size() == size {
+                    return;
+                }
                 let max_width = if w.max_width > 0 {
                     w.max_width
                 } else {
                     i32::MAX
                 };
                 let width = size.x.max(w.min_width).min(max_width);
-                let height = if w.clamp_height_to_display
+                let mut height = if w.clamp_height_to_display
                     && let Some(bounds) = display_bounds
                 {
                     let on_screen_horizontally =
@@ -595,7 +660,16 @@ impl MockState {
                 } else {
                     size.y
                 };
+                if w.clamp_shrink_past_display
+                    && let Some(bounds) = display_bounds
+                    && size.y < w.frame.height()
+                    && w.frame.max.y > bounds.max.y
+                {
+                    height = (size.y + 50).min(w.frame.height());
+                }
                 w.frame.max = w.frame.min + Size::new(width, height);
+                let frame = w.frame;
+                inner.geometry_ops.push((id, "resize", frame));
             }
         });
 
@@ -617,6 +691,8 @@ impl MockState {
                 if w.cached_origin.is_some() {
                     w.cached_origin = Some(origin);
                 }
+                let frame = w.frame;
+                inner.geometry_ops.push((id, "reposition", frame));
             }
         });
 
@@ -789,7 +865,11 @@ impl MockState {
         // window that had actually been focused.
         let s = self.clone();
         mw.expect_focus_without_raise()
-            .returning(move |_psn, _focused, _focused_psn| {
+            .returning(move |_psn, focused, _focused_psn| {
+                s.inner
+                    .force_write()
+                    .focused_without_raise
+                    .push((id, focused.id()));
                 s.set_focused_window(id);
             });
         let s = self.clone();
@@ -806,7 +886,33 @@ impl MockState {
     }
 
     pub fn create_application(&self, pid: Pid) -> Application {
-        self.create_application_with_observer(pid, || Ok(true))
+        let s = self.clone();
+        self.create_application_with_observer(pid, move || {
+            *s.inner.force_write().app_observes.entry(pid).or_default() += 1;
+            let delay = s
+                .inner
+                .force_read()
+                .apps
+                .get(&pid)
+                .map_or(Duration::ZERO, |app| app.observe_delay);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            Ok(!s.is_unresponsive(pid))
+        })
+    }
+
+    pub fn is_unresponsive(&self, pid: Pid) -> bool {
+        let inner = self.inner.force_read();
+        inner.apps.get(&pid).is_some_and(|app| app.unresponsive)
+    }
+
+    fn probe_answer(&self, pid: Pid) -> bool {
+        let inner = self.inner.force_read();
+        inner
+            .apps
+            .get(&pid)
+            .is_none_or(|app| app.probe_answers.unwrap_or(!app.unresponsive))
     }
 
     pub fn create_application_with_observer(
@@ -903,6 +1009,9 @@ impl MockState {
         let (s, ids) = (self.clone(), window_ids.clone());
         ma.expect_window_list().returning(move |_| {
             *s.inner.force_write().app_reads.entry(pid).or_default() += 1;
+            if s.is_unresponsive(pid) {
+                return Vec::new();
+            }
             ids().into_iter().map(|id| s.create_window(id)).collect()
         });
 
@@ -1031,6 +1140,13 @@ impl MockState {
                 .copied()
                 .collect::<Vec<_>>();
             Some(windows)
+        });
+
+        let s = self.clone();
+        wm.expect_probe_accessibility().returning(move |pid| {
+            let s = s.clone();
+            *s.inner.force_write().app_probes.entry(pid).or_default() += 1;
+            bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { s.probe_answer(pid) })
         });
 
         let s = self.clone();

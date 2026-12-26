@@ -581,6 +581,15 @@ impl Config {
             .unwrap_or(true)
     }
 
+    pub fn swipe_gesture_rubber_band(&self) -> bool {
+        self.inner()
+            .swipe
+            .as_ref()
+            .and_then(|swipe| swipe.gesture.as_ref())
+            .and_then(|gesture| gesture.rubber_band)
+            .unwrap_or(true)
+    }
+
     pub(crate) fn swipe_paging_config(
         &self,
     ) -> (bool, Option<usize>, SwipeGestureDirection, f64, bool) {
@@ -900,6 +909,10 @@ impl Config {
 
     pub fn mouse_resize_modifier(&self) -> Option<Modifiers> {
         self.options().mouse_resize_modifier
+    }
+
+    pub fn ffm_disable_modifier(&self) -> Option<Modifiers> {
+        self.options().ffm_disable_modifier
     }
 
     pub fn restore_enabled(&self) -> bool {
@@ -1509,6 +1522,10 @@ pub struct MainOptions {
     #[serde(default, deserialize_with = "deserialize_modifier")]
     #[cfg_attr(test, serde(serialize_with = "serialize_modifier"))]
     pub mouse_resize_modifier: Option<Modifiers>,
+    /// Modifier key(s) that temporarily suppress focus-follows-mouse while held.
+    #[serde(default, deserialize_with = "deserialize_modifier")]
+    #[cfg_attr(test, serde(serialize_with = "serialize_modifier"))]
+    pub ffm_disable_modifier: Option<Modifiers>,
     /// Override the system menubar height (in pixels).
     /// When set, this value is used instead of the height reported by macOS.
     pub menubar_height: Option<u16>,
@@ -3576,18 +3593,37 @@ fn gesture_paging_defaults_and_overrides_are_resolved() {
     assert!(!defaults.swipe_gesture_paging());
     assert_eq!(defaults.swipe_gesture_page_distance_cm(), 2.0);
     assert!(defaults.swipe_gesture_haptics());
+    assert!(defaults.swipe_gesture_rubber_band());
 
     let enabled = Config::try_from(
-        "[swipe.gesture]\npaging = true\npage_distance_cm = 3.5\nhaptics = false\n",
+        "[swipe.gesture]\npaging = true\npage_distance_cm = 3.5\nhaptics = false\nrubber_band = false\n",
     )
     .unwrap();
     assert!(enabled.swipe_gesture_paging());
     assert_eq!(enabled.swipe_gesture_page_distance_cm(), 3.5);
     assert!(!enabled.swipe_gesture_haptics());
+    assert!(!enabled.swipe_gesture_rubber_band());
 
-    let disabled = Config::try_from("[swipe.gesture]\npaging = false\nhaptics = true\n").unwrap();
+    let disabled =
+        Config::try_from("[swipe.gesture]\npaging = false\nhaptics = true\nrubber_band = true\n")
+            .unwrap();
     assert!(!disabled.swipe_gesture_paging());
     assert!(disabled.swipe_gesture_haptics());
+    assert!(disabled.swipe_gesture_rubber_band());
+}
+
+#[test]
+fn ffm_disable_modifier_defaults_to_none_and_parses_modifiers() {
+    assert_eq!(Config::default().ffm_disable_modifier(), None);
+
+    let fn_only = Config::try_from("[options]\nffm_disable_modifier = \"fn\"\n").unwrap();
+    assert_eq!(fn_only.ffm_disable_modifier(), Some(Modifiers::FN));
+
+    let combo = Config::try_from("[options]\nffm_disable_modifier = \"lctrl + alt\"\n").unwrap();
+    assert_eq!(
+        combo.ffm_disable_modifier(),
+        Some(Modifiers::LCTRL | Modifiers::ALT)
+    );
 }
 
 #[test]

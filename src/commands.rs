@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::config::snippet::{RuleSubject, SnippetDialect, window_rule_snippet};
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::drag::ColumnInTransit;
-use crate::ecs::focus::{FocusHistory, PageHapticRequest};
+use crate::ecs::focus::{FocusHistory, PageHapticRequest, PromoteFloatingLayer};
 use crate::ecs::layout::{
     Column, LayoutStrip, MIN_WINDOW_HEIGHT, StackItem, clamp_origin_to_viewport, strip_signature,
 };
@@ -139,6 +139,23 @@ pub fn register_commands(app: &mut bevy::app::App) {
         crate::ecs::layout_ops::apply_layout_ops
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
             .run_if(on_message::<Event>),
+    );
+    app.init_resource::<crate::ecs::layout_ops::LayoutWaiters>();
+    app.add_systems(
+        PostUpdate,
+        crate::ecs::layout_ops::answer_layout_waiters
+            .in_set(crate::ecs::PostUpdateSet::Bookkeeping)
+            .run_if(
+                // This reader's cursor is the condition's own, so reading here
+                // leaves the system's events to it.
+                |mut events: MessageReader<Event>,
+                 pending: Res<crate::ecs::layout_ops::LayoutWaiters>| {
+                    !pending.is_empty()
+                        || events
+                            .read()
+                            .any(|event| matches!(event, Event::AwaitLayout { .. }))
+                },
+            ),
     );
 
     query::register_query_commands(app);
@@ -739,6 +756,34 @@ fn command_focus_managed(
     }
 }
 
+/// Focuses `target` synchronously on the main thread before enqueueing ordered
+/// `RaiseWindow` calls for the floating tier. Making `target`'s app frontmost
+/// first demotes the previously focused app so `kAXRaiseAction` on sibling
+/// floats can lift them above it, and raising `target` last keeps it on top.
+fn raise_floating_tier(
+    target: Option<Entity>,
+    visible_floats: impl IntoIterator<Item = Entity>,
+    commands: &mut Commands,
+) {
+    let Some(target) = target else {
+        return;
+    };
+    commands.focus_entity(target, false);
+    for entity in visible_floats
+        .into_iter()
+        .filter(|&entity| entity != target)
+    {
+        commands.trigger(RaiseWindow {
+            entity,
+            with_strip: false,
+        });
+    }
+    commands.trigger(RaiseWindow {
+        entity: target,
+        with_strip: false,
+    });
+}
+
 fn command_raise_floating(
     mut messages: WindowCommands,
     windows: Windows,
@@ -755,28 +800,23 @@ fn command_raise_floating(
     }
 
     let display_bounds = active_display.bounds();
-    let workspace_id = active_display.active_strip().id();
-    let visible_floats =
-        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-    let is_visible_float = |entity: Entity| -> bool { visible_floats.contains(&entity) };
+    let active_strip = active_display.active_strip();
+    let workspace_id = active_strip.id();
+    let visible_floats: Vec<Entity> =
+        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+            .into_iter()
+            .filter(|&entity| !active_strip.contains(entity))
+            .collect();
 
     let target = focus_history
         .last_floating(workspace_id)
-        .filter(|entity| is_visible_float(*entity))
+        .filter(|entity| visible_floats.contains(entity))
         .or_else(|| visible_floats.first().copied());
 
-    for (_, entity) in windows.iter() {
-        if is_visible_float(entity) && Some(entity) != target {
-            commands.trigger(RaiseWindow {
-                entity,
-                with_strip: false,
-            });
-        }
+    if target.is_some() {
+        commands.trigger(PromoteFloatingLayer(Some(workspace_id)));
     }
-
-    if let Some(entity) = target {
-        commands.focus_entity(entity, true);
-    }
+    raise_floating_tier(target, visible_floats, &mut commands);
 }
 
 /// Focus-and-raise are deliberately coupled here: macOS AX raise can't lift a
@@ -805,53 +845,58 @@ fn command_toggle_floating_layer(
     let active_strip = active_display.active_strip();
     let workspace_id = active_strip.id();
 
+    let visible_floats: Vec<Entity> =
+        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+            .into_iter()
+            .filter(|&entity| !active_strip.contains(entity))
+            .collect();
+    let floating_target = focus_history
+        .last_floating(workspace_id)
+        .filter(|entity| visible_floats.contains(entity))
+        .or_else(|| visible_floats.first().copied());
+    let managed_target = focus_history
+        .last_managed(workspace_id)
+        .filter(|entity| active_strip.contains(*entity))
+        .or_else(|| active_strip.all_columns().into_iter().next());
+
+    // When both tiers exist on this workspace, switch directly to the opposite
+    // tier of the currently focused window (one press in either direction, even
+    // after manual focus via click, Cmd-Tab, or FFM). Fall back to flipping
+    // `FloatingLayer` when one tier is empty or focus lives elsewhere.
+    let desired_front = match windows.focused().map(|(_, entity)| entity) {
+        Some(entity) if visible_floats.contains(&entity) && managed_target.is_some() => Some(false),
+        Some(entity) if active_strip.contains(entity) && floating_target.is_some() => Some(true),
+        _ => None,
+    };
+
     let floating_front = floating_layers
         .iter_mut()
         .find_map(|mut layer| {
             if layer.workspace_id == workspace_id {
-                layer.flip();
+                match desired_front {
+                    Some(front) => layer.front = front,
+                    None => layer.flip(),
+                }
                 Some(layer.front)
             } else {
                 None
             }
         })
         .unwrap_or_else(|| {
-            // Started in front, so this first toggle puts it behind.
+            // Started in front, so flipping puts it behind unless overridden.
             let mut layer = FloatingLayer::new(workspace_id);
-            layer.flip();
+            match desired_front {
+                Some(front) => layer.front = front,
+                None => layer.flip(),
+            }
             commands.spawn((layer, ChildOf(active_display.entity())));
             layer.front
         });
 
-    let visible_floats =
-        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-    let visible_float = |entity: Entity| -> bool {
-        visible_floats.contains(&entity) && !active_strip.contains(entity)
-    };
-
-    let target = if floating_front {
-        focus_history
-            .last_floating(workspace_id)
-            .filter(|entity| visible_float(*entity))
-            .or_else(|| visible_floats.iter().copied().find(|e| visible_float(*e)))
-    } else {
-        focus_history
-            .last_managed(workspace_id)
-            .filter(|entity| active_strip.contains(*entity))
-            .or_else(|| active_strip.all_columns().into_iter().next())
-    };
-
     if floating_front {
-        windows
-            .iter()
-            .filter_map(|(_, e)| visible_float(e).then_some(e))
-            .for_each(|entity| {
-                commands.trigger(RaiseWindow {
-                    entity,
-                    with_strip: false,
-                });
-            });
-    } else if let Some(entity) = target {
+        raise_floating_tier(floating_target, visible_floats, &mut commands);
+    } else if let Some(entity) = managed_target {
+        commands.focus_entity(entity, false);
         commands.trigger(RaiseWindow {
             entity,
             with_strip: true,

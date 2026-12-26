@@ -331,6 +331,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
         Update,
         (
             systems::retry_application_observers.run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
+            systems::await_accessibility.run_if(on_timer(APP_OBSERVABILITY_CHECK_FREQ)),
             systems::recover_windowless_applications
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
@@ -349,7 +350,8 @@ pub fn register_systems(app: &mut bevy::app::App) {
             )
                 .chain()
                 .after(systems::add_launched_application)
-                .after(systems::add_existing_application),
+                .after(systems::add_existing_application)
+                .after(systems::await_accessibility),
             systems::finish_setup
                 .after(triggers::apply_window_positions)
                 .run_if(resource_exists::<Initializing>)
@@ -383,9 +385,10 @@ pub fn register_systems(app: &mut bevy::app::App) {
         PostUpdate,
         (
             systems::animate_entities,
+            systems::animate_resize_entities,
+            systems::commit_window_shrink.run_if(not(resource_exists::<Initializing>)),
             systems::commit_window_position.run_if(not(resource_exists::<Initializing>)),
             systems::verify_window_position.run_if(not(resource_exists::<Initializing>)),
-            systems::animate_resize_entities,
             systems::commit_window_size.run_if(not(resource_exists::<Initializing>)),
             systems::restore_enhanced_ui.run_if(crate::manager::enhanced_ui_restore_pending),
         )
@@ -959,9 +962,14 @@ impl SpawnCommandsExt for Commands<'_, '_> {
 
     #[instrument(level = Level::TRACE, skip(self))]
     fn focus_entity(&mut self, entity: Entity, raise: bool) {
-        if let Ok(mut entity_commands) = self.get_entity(entity) {
-            entity_commands.try_insert(FocusedMarker);
+        if self.get_entity(entity).is_ok() {
+            // Trigger `FocusWindow` before inserting `FocusedMarker` so
+            // `focus_window_trigger` still sees the previously focused window
+            // via `windows.focused()` when calling `focus_without_raise`.
             self.trigger(focus::FocusWindow { entity, raise });
+            if let Ok(mut entity_commands) = self.get_entity(entity) {
+                entity_commands.try_insert(FocusedMarker);
+            }
         }
     }
 

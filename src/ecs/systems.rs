@@ -8,8 +8,8 @@ use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
 use bevy::math::{IRect, IVec2, Vec2};
-use bevy::tasks::AsyncComputeTaskPool;
 use bevy::tasks::futures_lite::future;
+use bevy::tasks::{AsyncComputeTaskPool, Task};
 use bevy::time::Time;
 use objc2_foundation::NSPoint;
 use std::collections::HashSet;
@@ -27,7 +27,7 @@ use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
-use crate::ecs::params::{ActiveDisplay, FrameActivity, Windows};
+use crate::ecs::params::{FrameActivity, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
     LowPowerMode, MissionControlActive, ParkedTabMarker, Position, ReadDisplayProperties,
@@ -49,6 +49,105 @@ use crate::tab_indicator::TabIndicatorLayout;
 #[derive(bevy::ecs::component::Component)]
 pub(super) struct PendingApplicationObservation;
 
+#[derive(Debug)]
+enum ProbePhase {
+    /// Probe again once this much time has elapsed since startup.
+    Resting(Duration),
+    Probing(Task<bool>),
+}
+
+/// An application that left an observer registration unanswered until the
+/// accessibility timeout. Every further call could hold the main thread, and
+/// the input tap with it, for that long, so the launch and recovery systems
+/// leave the application alone until it answers a probe on a worker thread.
+#[derive(bevy::ecs::component::Component)]
+pub(super) struct AwaitingAccessibility {
+    phase: ProbePhase,
+    next_rest: Duration,
+    remaining_probes: u32,
+    remaining_observe_stalls: u32,
+    remaining_observe_retries: u32,
+}
+
+impl AwaitingAccessibility {
+    /// Initial rest after a failed probe or timed-out registration (`1s -> 2s -> 4s -> 8s`).
+    const INITIAL_REST: Duration = Duration::from_secs(1);
+    const MAX_REST: Duration = Duration::from_secs(8);
+    /// Elapsed wall-clock duration above which an `Ok(false)` from `app.observe()`
+    /// is treated as a real main-thread stall (approaching the 250ms AX timeout)
+    /// rather than a fast partial refusal (such as Emacs startup).
+    const OBSERVE_STALL_THRESHOLD: Duration = Duration::from_millis(100);
+    /// Total worker probes across the backoff schedule (~2 minutes: 0 + 1 + 2 + 4 + 14*8 = 119s).
+    const MAX_PROBES: u32 = 18;
+    /// Tighter cap when probes answer but main-thread `observe()` still stalls,
+    /// since each attempt blocks the main thread for `AX_MESSAGING_TIMEOUT_SEC`.
+    const MAX_OBSERVE_STALLS: u32 = 5;
+    /// Bounded 1s retries when probes answer and `observe()` returns a fast
+    /// `Ok(false)` (matching `WINDOW_RECOVERY_ATTEMPTS`).
+    const MAX_OBSERVE_RETRIES: u32 = WINDOW_RECOVERY_ATTEMPTS;
+
+    fn probe_now() -> Self {
+        Self {
+            phase: ProbePhase::Resting(Duration::ZERO),
+            next_rest: Self::INITIAL_REST,
+            remaining_probes: Self::MAX_PROBES,
+            remaining_observe_stalls: Self::MAX_OBSERVE_STALLS,
+            remaining_observe_retries: Self::MAX_OBSERVE_RETRIES,
+        }
+    }
+
+    fn schedule_backoff_rest(&mut self, now: Duration) {
+        let rest = self.next_rest;
+        self.next_rest = (rest * 2).min(Self::MAX_REST);
+        self.phase = ProbePhase::Resting(now + rest);
+    }
+
+    /// Records a failed worker probe. Returns `true` if another probe should be
+    /// attempted after resting, or `false` once the probe budget is exhausted.
+    fn record_failed_probe(&mut self, now: Duration) -> bool {
+        self.remaining_probes = self.remaining_probes.saturating_sub(1);
+        if self.remaining_probes == 0 {
+            return false;
+        }
+        self.schedule_backoff_rest(now);
+        true
+    }
+
+    /// Records a slow main-thread `observe()` timeout after a probe answered.
+    /// Returns `true` if retries remain, or `false` once the stall cap is hit.
+    fn record_observe_stall(&mut self, now: Duration) -> bool {
+        self.remaining_observe_stalls = self.remaining_observe_stalls.saturating_sub(1);
+        if self.remaining_observe_stalls == 0 {
+            return false;
+        }
+        self.schedule_backoff_rest(now);
+        true
+    }
+
+    /// Records a fast partial `observe() == Ok(false)` from a responsive app.
+    /// Returns `true` if retries remain, or `false` once the retry cap is hit.
+    fn record_fast_observe_retry(&mut self, now: Duration) -> bool {
+        self.remaining_observe_retries = self.remaining_observe_retries.saturating_sub(1);
+        if self.remaining_observe_retries == 0 {
+            return false;
+        }
+        self.next_rest = Self::INITIAL_REST;
+        self.phase = ProbePhase::Resting(now + Self::INITIAL_REST);
+        true
+    }
+}
+
+fn stop_awaiting_accessibility(commands: &mut Commands, entity: Entity) {
+    if let Ok(mut entity_commands) = commands.get_entity(entity) {
+        entity_commands.try_remove::<(
+            AwaitingAccessibility,
+            PendingApplicationObservation,
+            FreshMarker,
+            PendingWindowRecovery,
+        )>();
+    }
+}
+
 // Bounded post-launch recovery budget (in 1s ticks) for newly launched
 // processes and applications whose initial `FreshMarker` grace period expired
 // before readiness, observer registration, or their first window settled.
@@ -63,6 +162,26 @@ impl Default for PendingWindowRecovery {
     }
 }
 
+/// Launched applications whose windows have yet to be found.
+type LaunchedApplications<'w, 's> = Populated<
+    'w,
+    's,
+    (&'static mut Application, Entity, Has<Children>),
+    (With<FreshMarker>, Without<AwaitingAccessibility>),
+>;
+
+/// Applications that refused an observer registration, rather than leaving it
+/// unanswered.
+type RetryableObservations<'w, 's> = Populated<
+    'w,
+    's,
+    (Entity, &'static mut Application),
+    (
+        With<PendingApplicationObservation>,
+        Without<AwaitingAccessibility>,
+    ),
+>;
+
 type RecoverableApplications<'w, 's> = Populated<
     'w,
     's,
@@ -72,6 +191,7 @@ type RecoverableApplications<'w, 's> = Populated<
         Option<&'static ChildOf>,
         Option<&'static mut PendingWindowRecovery>,
         Has<PendingApplicationObservation>,
+        Has<AwaitingAccessibility>,
     ),
     (
         Without<Children>,
@@ -205,26 +325,30 @@ pub fn gather_displays(window_manager: Res<WindowManager>, mut commands: Command
     }
 }
 
-/// Pre-creates additional (empty) virtual workspaces on every physical space,
-/// so that `config.default_workspaces()` virtual workspaces exist right after
-/// startup instead of only being created on first use.
+/// Syncs the initial `virtual_index: 0` strip origins onto each display's
+/// padded, dock-inset viewport (once `ReadDisplayProperties` and
+/// `gather_initial_processes` have populated `DockPosition`, notch/menubar
+/// overrides, and `Config`) and pre-creates additional empty virtual
+/// workspaces when `config.default_workspaces() > 1`.
 ///
-/// Must run after [`gather_displays`], which spawns the `virtual_index: 0`
-/// strip for every physical space.
+/// Must run after [`gather_displays`] and [`gather_initial_processes`].
 pub fn initialise_workspaces(
-    strips: Query<(&LayoutStrip, &ChildOf, &Position)>,
+    mut strips: Query<(&LayoutStrip, &ChildOf, &mut Position)>,
+    displays: DisplayViewports,
     config: Res<Config>,
     mut commands: Commands,
 ) {
     let wanted = config.default_workspaces();
-    if wanted <= 1 {
-        return;
-    }
-
     let mut seen = HashSet::new();
-    for (strip, child_of, origin) in &strips {
+    for (strip, child_of, mut origin) in &mut strips {
         if strip.virtual_index != 0 || !seen.insert((strip.id(), child_of.parent())) {
             continue;
+        }
+        if let Ok((display, dock)) = displays.get(child_of.parent()) {
+            let viewport_min = display.actual_display_bounds(dock, &config).min;
+            if origin.0 != viewport_min {
+                origin.0 = viewport_min;
+            }
         }
         for virtual_index in 1..wanted {
             commands.spawn_layout_strip(
@@ -291,9 +415,13 @@ pub(crate) fn add_existing_application(
     for (mut app, entity) in fresh_apps {
         let mut offscreen_windows = vec![];
 
-        let observed = app.observe().is_ok_and(|result| result);
+        let observation = app.observe();
+        let observed = matches!(observation, Ok(true));
         if !observed && let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_insert(PendingApplicationObservation);
+            if observation.is_ok() {
+                entity_commands.try_insert(AwaitingAccessibility::probe_now());
+            }
         }
         if observed
             && let Ok((found_windows, offscreen)) = window_manager
@@ -503,7 +631,7 @@ pub(super) fn add_launched_process(
 
         // Process readiness precedes usable AX during Emacs startup.
         // Keep this Application even when subscriptions fail; poll windows separately.
-        let observed = app.observe().is_ok_and(|good| good);
+        let observation = app.observe();
         let timeout = Timeout::new(
             APP_OBSERVABLE_TIMEOUT,
             Some(format!(
@@ -527,8 +655,11 @@ pub(super) fn add_launched_process(
             timeout,
             ChildOf(entity),
         ));
-        if !observed {
+        if !matches!(observation, Ok(true)) {
             entity_commands.insert(PendingApplicationObservation);
+            if observation.is_ok() {
+                entity_commands.insert(AwaitingAccessibility::probe_now());
+            }
             debug!(
                 "retaining application with pending observers {}",
                 process.name()
@@ -548,7 +679,7 @@ pub(super) fn add_launched_process(
 /// * `windows` - A query for all `Window` components, used to check for existing windows.
 /// * `commands` - Bevy commands to spawn entities and manage components.
 pub(super) fn add_launched_application(
-    app_query: Populated<(&mut Application, Entity, Has<Children>), With<FreshMarker>>,
+    app_query: LaunchedApplications,
     windows: Windows,
     config: Res<Config>,
     mut commands: Commands,
@@ -582,16 +713,110 @@ pub(super) fn add_launched_application(
 }
 
 /// Retry on the retained Application, preserving already registered callbacks.
-pub(super) fn retry_application_observers(
-    mut apps: Populated<(Entity, &mut Application), With<PendingApplicationObservation>>,
+pub(super) fn retry_application_observers(mut apps: RetryableObservations, mut commands: Commands) {
+    for (entity, mut app) in &mut apps {
+        let Ok(ready) = app.observe() else {
+            continue;
+        };
+        let Ok(mut entity_commands) = commands.get_entity(entity) else {
+            continue;
+        };
+        if ready {
+            entity_commands.try_remove::<PendingApplicationObservation>();
+            debug!("application observers ready for pid {}", app.pid());
+        } else {
+            entity_commands.try_insert(AwaitingAccessibility::probe_now());
+        }
+    }
+}
+
+/// Probes unresponsive applications on a worker thread, and retries their
+/// observers on the main thread only after one answers.
+pub(super) fn await_accessibility(
+    mut waiting: Populated<(
+        Entity,
+        &mut Application,
+        &mut AwaitingAccessibility,
+        Has<Children>,
+    )>,
+    window_manager: Res<WindowManager>,
+    config: Res<Config>,
+    time: Res<Time>,
     mut commands: Commands,
 ) {
-    for (entity, mut app) in &mut apps {
-        if app.observe().is_ok_and(|ready| ready) {
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_remove::<PendingApplicationObservation>();
+    let now = time.elapsed();
+    for (entity, mut app, mut state, has_windows) in &mut waiting {
+        match &mut state.phase {
+            ProbePhase::Resting(until) if now < *until => continue,
+            ProbePhase::Resting(_) => {
+                state.phase = ProbePhase::Probing(window_manager.probe_accessibility(app.pid()));
+                continue;
             }
-            debug!("application observers ready for pid {}", app.pid());
+            ProbePhase::Probing(task) => match future::block_on(future::poll_once(task)) {
+                None => continue,
+                Some(false) => {
+                    if !state.record_failed_probe(now) {
+                        warn!(
+                            "stopping accessibility probes for pid {} after {} unanswered attempts",
+                            app.pid(),
+                            AwaitingAccessibility::MAX_PROBES
+                        );
+                        stop_awaiting_accessibility(&mut commands, entity);
+                    }
+                    continue;
+                }
+                Some(true) => {}
+            },
+        }
+
+        let observe_started = Instant::now();
+        let observation = app.observe();
+        let observe_stalled =
+            observe_started.elapsed() >= AwaitingAccessibility::OBSERVE_STALL_THRESHOLD;
+        if matches!(observation, Ok(false)) && observe_stalled {
+            if !state.record_observe_stall(now) {
+                warn!(
+                    "stopping accessibility retries for pid {} after {} stalled observer registrations",
+                    app.pid(),
+                    AwaitingAccessibility::MAX_OBSERVE_STALLS
+                );
+                stop_awaiting_accessibility(&mut commands, entity);
+            }
+            continue;
+        }
+        // Nothing replays a creation missed while the application was stuck,
+        // and a missing observer must not gate discovery of usable windows.
+        let mut found_windows = false;
+        if !has_windows {
+            let windows = app.window_list(&config);
+            if !windows.is_empty() {
+                found_windows = true;
+                commands.trigger(SpawnWindowTrigger(windows));
+            }
+        }
+        if matches!(observation, Ok(false)) {
+            if found_windows && let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_remove::<FreshMarker>();
+            }
+            if !state.record_fast_observe_retry(now) {
+                warn!(
+                    "stopping accessibility retries for pid {} after {} partial observer registrations",
+                    app.pid(),
+                    AwaitingAccessibility::MAX_OBSERVE_RETRIES
+                );
+                stop_awaiting_accessibility(&mut commands, entity);
+            }
+            continue;
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<AwaitingAccessibility>();
+            if found_windows {
+                entity_commands.try_remove::<FreshMarker>();
+            }
+            if observation.is_ok() {
+                entity_commands.try_remove::<PendingApplicationObservation>();
+                debug!("application observers ready for pid {}", app.pid());
+            }
         }
     }
 }
@@ -606,8 +831,10 @@ pub(super) fn recover_windowless_applications(
     config: Res<Config>,
     mut commands: Commands,
 ) {
-    for (entity, app, child_of, recovery, pending_observation) in &mut apps {
-        if let Some(app) = app {
+    for (entity, app, child_of, recovery, pending_observation, unresponsive) in &mut apps {
+        if let Some(app) = app
+            && !unresponsive
+        {
             let windows = app.window_list(&config);
             if !windows.is_empty() {
                 commands.trigger(SpawnWindowTrigger(windows));
@@ -1619,6 +1846,43 @@ pub(super) fn update_tab_indicators(
     );
 }
 
+/// Windows whose position and size both changed on the same tick.
+type ShrinkingWindows<'w, 's> = Populated<
+    'w,
+    's,
+    (Entity, &'static mut Window, &'static Bounds),
+    (Changed<Bounds>, Changed<Position>),
+>;
+
+/// Shrinks any axis getting smaller before [`commit_window_position`] moves a
+/// window whose `Position` and `Bounds` both changed on the same tick.
+///
+/// Moving a full-height window downward into a stacked slot before shrinking
+/// it pushes its bottom half past the display boundary (and onto the lower
+/// monitor in a vertical dual-display setup), where macOS/`AppKit` can clamp
+/// the subsequent vertical shrink. Growing axes still wait until after
+/// [`commit_window_position`] in [`commit_window_size`] so unstacking and
+/// stack-to-tabbed expansions move to the top of the column first.
+#[instrument(level = Level::TRACE, skip_all)]
+pub(super) fn commit_window_shrink(
+    drag: Res<crate::ecs::drag::WindowDrag>,
+    mut shrinking_windows: ShrinkingWindows,
+) {
+    shrinking_windows
+        .par_iter_mut()
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
+        .for_each(|(entity, mut window, bounds)| {
+            if drag.holds(entity) {
+                return;
+            }
+            let current = window.frame().size();
+            let pre_size = current.min(bounds.0);
+            if pre_size != current && pre_size.x > 0 && pre_size.y > 0 {
+                objc2::rc::autoreleasepool(|_| window.resize(pre_size));
+            }
+        });
+}
+
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_position(
     drag: Res<crate::ecs::drag::WindowDrag>,
@@ -1756,29 +2020,38 @@ pub(super) fn verify_window_position(
 /// Resizes windows whose `Bounds` changed, keeping each one's width as a
 /// share of the display its strip is on: a strip on the display without
 /// focus is sized for its own, and a share of the other would grow or shrink
-/// the window wherever it went next. A window in no strip is of the active
-/// display.
+/// the window wherever it went next. A window in no strip falls back to the
+/// active display (or any remaining display if `ActiveDisplayMarker` is
+/// momentarily absent during a focused-display removal).
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
     drag: Res<crate::ecs::drag::WindowDrag>,
-    active_display: ActiveDisplay,
     strips: Query<(&LayoutStrip, &ChildOf)>,
-    displays: Query<&Display>,
+    displays: Query<(&Display, Has<ActiveDisplayMarker>)>,
     mut resized_windows: Populated<
         (Entity, &mut Window, &Bounds, &mut WidthRatio),
         Changed<Bounds>,
     >,
 ) {
-    let fallback = active_display.bounds().width();
+    let fallback = displays
+        .iter()
+        .find_map(|(display, active)| active.then(|| display.bounds().width()))
+        .or_else(|| {
+            displays
+                .iter()
+                .next()
+                .map(|(display, _)| display.bounds().width())
+        });
     let widths: EntityHashMap<i32> = resized_windows
         .iter()
-        .map(|(entity, ..)| {
+        .filter_map(|(entity, ..)| {
             let width = strips
                 .iter()
                 .find(|(strip, _)| strip.contains(entity))
                 .and_then(|(_, parent)| displays.get(parent.parent()).ok())
-                .map_or(fallback, |display| display.bounds().width());
-            (entity, width)
+                .map(|(display, _)| display.bounds().width())
+                .or(fallback)?;
+            Some((entity, width))
         })
         .collect();
     resized_windows
@@ -1788,8 +2061,11 @@ pub(super) fn commit_window_size(
             if drag.holds(entity) {
                 return;
             }
-            let width = widths.get(&entity).copied().unwrap_or(fallback);
-            width_ratio.0 = f64::from(size.0.x) / f64::from(width);
+            if let Some(&width) = widths.get(&entity)
+                && width > 0
+            {
+                width_ratio.0 = f64::from(size.0.x) / f64::from(width);
+            }
             objc2::rc::autoreleasepool(|_| window.resize(size.0));
         });
 }

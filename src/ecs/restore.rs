@@ -19,7 +19,7 @@ use crate::ecs::state::{
 };
 use crate::ecs::workspace::{PreviousStripPosition, RestoredActivation};
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, Position, RestoreWindowState,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, Position, RestoreWindowState,
     SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
 };
 use crate::manager::{Application, Display, Window};
@@ -707,6 +707,17 @@ pub(crate) fn matches_startup_restore_state(
     })
 }
 
+type RestoreDisplays<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Display,
+        Option<&'static DockPosition>,
+        Has<ActiveDisplayMarker>,
+    ),
+>;
+
 #[allow(clippy::too_many_lines)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn restore_window_state(
@@ -717,7 +728,7 @@ pub(super) fn restore_window_state(
         Option<&ChildOf>,
         Has<ActiveWorkspaceMarker>,
     )>,
-    displays: Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
+    displays: RestoreDisplays,
     apps: Query<&Application>,
     mut session: Option<ResMut<SessionRestore>>,
     restoration: Option<Res<PaneruState>>,
@@ -834,7 +845,7 @@ pub(super) fn restore_window_state(
 
     let mut restored_strips = 0;
     for planned in &plan.strips {
-        let Some((display_entity, display)) = select_display(
+        let Some((display_entity, display, dock)) = select_display(
             planned.workspace_id,
             planned.display_id,
             &existing_workspace_parents,
@@ -846,6 +857,7 @@ pub(super) fn restore_window_state(
             );
             continue;
         };
+        let viewport = display.actual_display_bounds(dock, &ctx.config);
 
         let mut strip = layout_strip_from_plan(planned);
         if strip.len() == 0 {
@@ -872,7 +884,7 @@ pub(super) fn restore_window_state(
             } else {
                 let parked = display.bounds().max - PARKED_STRIP_SLIVER;
                 let previous = PreviousStripPosition {
-                    origin: display.bounds().min,
+                    origin: viewport.min,
                     focus: strip.first(),
                 };
                 ctx.commands
@@ -908,7 +920,7 @@ pub(super) fn restore_window_state(
         let is_shown =
             is_global_active || (is_active && !active_display_entities.contains(&display_entity));
         let origin = if is_shown {
-            display.bounds().min
+            viewport.min
         } else {
             display.bounds().max - PARKED_STRIP_SLIVER
         };
@@ -920,7 +932,7 @@ pub(super) fn restore_window_state(
                     && let Ok(mut entity_commands) = ctx.commands.get_entity(entity)
                 {
                     let existing_previous = PreviousStripPosition {
-                        origin: display.bounds().min,
+                        origin: viewport.min,
                         focus: strip.first(),
                     };
                     entity_commands
@@ -932,7 +944,7 @@ pub(super) fn restore_window_state(
         }
 
         let previous = PreviousStripPosition {
-            origin: display.bounds().min,
+            origin: viewport.min,
             focus: strip.first(),
         };
 
@@ -1052,10 +1064,10 @@ fn select_display<'a>(
     workspace_id: WorkspaceId,
     planned_display_id: Option<CGDirectDisplayID>,
     existing_workspace_parents: &HashMap<WorkspaceId, Entity>,
-    displays: &'a Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
-) -> Option<(Entity, &'a Display)> {
+    displays: &'a RestoreDisplays,
+) -> Option<(Entity, &'a Display, Option<&'a DockPosition>)> {
     if let Some(display_entity) = existing_workspace_parents.get(&workspace_id)
-        && let Ok((entity, display, _)) = displays.get(*display_entity)
+        && let Ok((entity, display, dock, _)) = displays.get(*display_entity)
     {
         let current_display_id = display.id();
         if planned_display_id.is_some_and(|display_id| display_id != current_display_id) {
@@ -1063,16 +1075,16 @@ fn select_display<'a>(
                 "Session restore remapping workspace {} from saved display {:?} to current display {}",
                 workspace_id, planned_display_id, current_display_id
             );
-            return Some((entity, display));
+            return Some((entity, display, dock));
         }
     }
 
     if let Some(display_id) = planned_display_id {
-        if let Some((entity, display, _)) = displays
+        if let Some((entity, display, dock, _)) = displays
             .iter()
-            .find(|(_, display, _)| display.id() == display_id)
+            .find(|(_, display, _, _)| display.id() == display_id)
         {
-            return Some((entity, display));
+            return Some((entity, display, dock));
         }
         info!(
             "Session restore remapping workspace {} from missing display {}",
@@ -1081,16 +1093,20 @@ fn select_display<'a>(
     }
 
     if let Some(display_entity) = existing_workspace_parents.get(&workspace_id)
-        && let Ok((entity, display, _)) = displays.get(*display_entity)
+        && let Ok((entity, display, dock, _)) = displays.get(*display_entity)
     {
-        return Some((entity, display));
+        return Some((entity, display, dock));
     }
 
     displays
         .iter()
-        .find(|(_, _, active)| *active)
-        .or_else(|| displays.iter().min_by_key(|(_, display, _)| display.id()))
-        .map(|(entity, display, _)| (entity, display))
+        .find(|(_, _, _, active)| *active)
+        .or_else(|| {
+            displays
+                .iter()
+                .min_by_key(|(_, display, _, _)| display.id())
+        })
+        .map(|(entity, display, dock, _)| (entity, display, dock))
 }
 
 fn apply_planned_columns(strip: &mut LayoutStrip, columns: &[PlannedColumn]) {

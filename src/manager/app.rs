@@ -1,12 +1,12 @@
 use accessibility_sys::{
     AXObserverRef, AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
-    kAXErrorSuccess,
+    kAXErrorCannotComplete, kAXErrorSuccess, kAXRoleAttribute,
 };
 use bevy::ecs::component::Component;
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
-use objc2_core_foundation::{CFRetained, CFString, kCFRunLoopCommonModes};
+use objc2_core_foundation::{CFRetained, CFString, CFType, kCFRunLoopCommonModes};
 use std::ffi::c_void;
 use std::pin::Pin;
 use std::ptr::null_mut;
@@ -17,7 +17,7 @@ use stdext::function_name;
 use tracing::{debug, error};
 
 use super::skylight::_SLPSGetFrontProcess;
-use super::{ProcessApi, Window, WindowOS, ax_window_id};
+use super::{AXUIElementCopyAttributeValue, ProcessApi, Window, WindowOS, ax_window_id};
 use crate::config::Config;
 use crate::errors::{Error, Result};
 use crate::events::{DestroySource, Event, EventSender};
@@ -31,6 +31,26 @@ use crate::util::{AXUIAttributes, AXUIWrapper, MacResult, add_run_loop, remove_r
 /// element before giving up. See [`ApplicationOS::new`] for why this is set at
 /// all; the default is six seconds.
 const AX_MESSAGING_TIMEOUT_SEC: f32 = 0.25;
+
+/// Whether the app answers an accessibility question at all; an error is an
+/// answer too. Blocks for up to [`AX_MESSAGING_TIMEOUT_SEC`], so it must run
+/// on a worker thread, which has no run loop to drain an autorelease pool.
+pub(crate) fn answers_accessibility(pid: Pid) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        let Ok(element) = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })
+        else {
+            return true;
+        };
+        unsafe { AXUIElementSetMessagingTimeout(element.as_ptr(), AX_MESSAGING_TIMEOUT_SEC) };
+        let name = CFString::from_static_str(kAXRoleAttribute);
+        let mut value: *mut CFType = null_mut();
+        let result = unsafe { AXUIElementCopyAttributeValue(element.as_ptr(), &name, &mut value) };
+        if let Some(value) = NonNull::new(value) {
+            drop(unsafe { CFRetained::<CFType>::from_raw(value) });
+        }
+        result != kAXErrorCannotComplete
+    })
+}
 
 /// A static `LazyLock` that holds a list of `AXNotification` strings to be observed for application-level events.
 /// These notifications are general events related to an application's lifecycle and state changes,

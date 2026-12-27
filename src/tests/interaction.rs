@@ -2307,6 +2307,40 @@ fn mouse_outside_corner_still_changes_focus() {
 }
 
 #[test]
+fn focus_without_raise_receives_previously_focused_window() {
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use objc2_core_foundation::CGPoint;
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::West)),
+        },
+        Event::MouseMoved {
+            point: CGPoint { x: 500.0, y: 400.0 },
+            modifiers: Modifiers::empty(),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(3)
+        .on_iteration(1, |world, state| {
+            assert_focused!(world, 0);
+            let _ = state.take_focused_without_raise();
+        })
+        .on_iteration(2, |world, state| {
+            assert_focused!(world, 1);
+            assert_eq!(
+                state.take_focused_without_raise(),
+                vec![(1, 0)],
+                "focus_without_raise must receive the previously focused window, not self"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
 fn toggle_floating_layer_flips_state() {
     fn current_layer(world: &mut World) -> FloatingLayer {
         let mut query = world.query::<&FloatingLayer>();
@@ -2344,6 +2378,347 @@ fn toggle_floating_layer_flips_state() {
         .run(commands);
 }
 
+#[test]
+fn toggle_floating_layer_focuses_and_raises_target_tier() {
+    fn layer_front(world: &mut World) -> bool {
+        let mut query = world.query::<&FloatingLayer>();
+        query
+            .query(world)
+            .iter()
+            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
+            .expect("active workspace has FloatingLayer")
+            .front
+    }
+
+    let config = Config::try_from(
+        r#"
+[options]
+
+[bindings]
+
+[windows.dialogs]
+title = ".*"
+subrole = "AXDialog"
+floating = true
+"#,
+    )
+    .expect("config should parse");
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        // Focus float 10 so FocusHistory remembers it as last_floating.
+        Event::WindowFocused { window_id: 10 },
+        // Move focus back to managed window 0 before toggling.
+        Event::Command {
+            command: Command::Window(Operation::FocusManaged),
+        },
+        // First toggle from tile 0 switches straight to the floating tier in one press.
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        // Second toggle from float 10 buries floats and returns to tile 0 in one press.
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        // Manual OS focus (e.g. Cmd-Tab / click) onto float 9 while layer is behind
+        // promotes FloatingLayer.front back to true.
+        Event::WindowFocused { window_id: 9 },
+        // One press of togglefloatlayer from the manually focused float returns to tiles.
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(3)
+        .with_window(9, |window| window.subrole = "AXDialog".to_string())
+        .with_window(10, |window| window.subrole = "AXDialog".to_string())
+        .on_iteration(0, |_world, state| {
+            // Prepare OS focus state for the manual WindowFocused(10) on step 1.
+            state.set_focused_window(10);
+        })
+        .on_iteration(2, |world, state| {
+            assert_focused!(world, 0);
+            let _ = state.take_raised();
+        })
+        .on_iteration(3, |world, state| {
+            assert_focused!(world, 10);
+            assert!(layer_front(world));
+            let raised = state.take_raised();
+            assert_eq!(
+                raised,
+                vec![9, 10],
+                "sibling float raised before target float, target raised last: {raised:?}"
+            );
+        })
+        .on_iteration(4, |world, state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+            let raised = state.take_raised();
+            assert_eq!(raised.last(), Some(&0), "focused managed tile raised last");
+            assert!(
+                raised.iter().any(|&id| id != 0 && id != 9 && id != 10),
+                "visible sibling managed tile must be raised: {raised:?}"
+            );
+            assert!(
+                !raised.contains(&9) && !raised.contains(&10),
+                "floats must stay behind when toggling back to tiled tier: {raised:?}"
+            );
+            // Prepare OS focus state for the manual WindowFocused(9) on step 5.
+            state.set_focused_window(9);
+        })
+        .on_iteration(5, |world, state| {
+            assert_focused!(world, 9);
+            assert!(
+                layer_front(world),
+                "manual OS focus onto a float must promote FloatingLayer.front"
+            );
+            let _ = state.take_raised();
+        })
+        .on_iteration(6, |world, state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+            let raised = state.take_raised();
+            assert_eq!(raised.last(), Some(&0), "focused managed tile raised last");
+            assert!(
+                !raised.contains(&9) && !raised.contains(&10),
+                "single toggle after manual float focus must bury floats: {raised:?}"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn ffm_hover_vs_click_on_buried_float_layer_state() {
+    use crate::events::MouseButton;
+    use crate::platform::Modifiers;
+    use objc2_core_foundation::CGPoint;
+
+    fn layer_front(world: &mut World) -> bool {
+        let mut query = world.query::<&FloatingLayer>();
+        query
+            .query(world)
+            .iter()
+            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
+            .expect("active workspace has FloatingLayer")
+            .front
+    }
+
+    let config = Config::try_from(
+        r#"
+[options]
+focus_follows_mouse = true
+
+[bindings]
+
+[windows.dialogs]
+title = ".*"
+subrole = "AXDialog"
+floating = true
+"#,
+    )
+    .expect("config should parse");
+
+    let float_frame = IRect::from_corners(
+        IVec2::new(TEST_WINDOW_WIDTH + 100, 100),
+        IVec2::new(TEST_DISPLAY_WIDTH - 50, 500),
+    );
+    let float_center = float_frame.center();
+    let float_point = CGPoint {
+        x: f64::from(float_center.x),
+        y: f64::from(float_center.y),
+    };
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        // Put the floating layer behind: tile 0 -> float 9 -> tile 0 (front = false).
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        // Non-raising FFM hover onto float 9 focuses it without promoting FloatingLayer.
+        Event::MouseMoved {
+            point: float_point,
+            modifiers: Modifiers::empty(),
+        },
+        // One press of togglefloatlayer from the FFM-focused float still returns to tile 0.
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        // Hover again (front stays false), then click float 9 -> promotes FloatingLayer.
+        Event::MouseMoved {
+            point: float_point,
+            modifiers: Modifiers::empty(),
+        },
+        Event::MouseDown {
+            point: float_point,
+            button: MouseButton::Left,
+            modifiers: Modifiers::empty(),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_window(9, move |window| {
+            window.subrole = "AXDialog".to_string();
+            window.frame = float_frame;
+        })
+        .on_iteration(2, |world, _state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(3, |world, _state| {
+            assert_focused!(world, 9);
+            assert!(
+                !layer_front(world),
+                "non-raising FFM hover must not promote FloatingLayer.front"
+            );
+        })
+        .on_iteration(4, |world, _state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(5, |world, _state| {
+            assert_focused!(world, 9);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(6, |world, _state| {
+            assert!(
+                layer_front(world),
+                "clicking a floating window must promote FloatingLayer.front"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn raise_floating_and_focus_unmanaged_promote_buried_floating_layer() {
+    fn layer_front(world: &mut World) -> bool {
+        let mut query = world.query::<&FloatingLayer>();
+        query
+            .query(world)
+            .iter()
+            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
+            .expect("active workspace has FloatingLayer")
+            .front
+    }
+
+    let config = Config::try_from(
+        r#"
+[options]
+
+[bindings]
+
+[windows.dialogs]
+title = ".*"
+subrole = "AXDialog"
+floating = true
+"#,
+    )
+    .expect("config should parse");
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        Event::Command {
+            command: Command::Window(Operation::RaiseFloating),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        },
+        Event::Command {
+            command: Command::Window(Operation::FocusUnmanaged),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(2)
+        .with_window(9, |window| window.subrole = "AXDialog".to_string())
+        .on_iteration(2, |world, _state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(3, |world, _state| {
+            assert_focused!(world, 9);
+            assert!(
+                layer_front(world),
+                "raise floating must promote FloatingLayer.front"
+            );
+        })
+        .on_iteration(4, |world, _state| {
+            assert_focused!(world, 0);
+            assert!(!layer_front(world));
+        })
+        .on_iteration(5, |world, _state| {
+            assert_focused!(world, 9);
+            assert!(
+                layer_front(world),
+                "focus unmanaged must promote FloatingLayer.front"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn raise_floating_focuses_target_and_raises_it_last() {
+    let config = Config::try_from(
+        r#"
+[options]
+
+[bindings]
+
+[windows.dialogs]
+title = ".*"
+subrole = "AXDialog"
+floating = true
+"#,
+    )
+    .expect("config should parse");
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::WindowFocused { window_id: 10 },
+        Event::Command {
+            command: Command::Window(Operation::FocusManaged),
+        },
+        Event::Command {
+            command: Command::Window(Operation::RaiseFloating),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(3)
+        .with_window(9, |window| window.subrole = "AXDialog".to_string())
+        .with_window(10, |window| window.subrole = "AXDialog".to_string())
+        .on_iteration(0, |_world, state| {
+            state.set_focused_window(10);
+        })
+        .on_iteration(2, |world, state| {
+            assert_focused!(world, 0);
+            let _ = state.take_raised();
+        })
+        .on_iteration(3, |world, state| {
+            assert_focused!(world, 10);
+            let raised = state.take_raised();
+            assert_eq!(
+                raised,
+                vec![9, 10],
+                "raise floating must raise sibling floats first and target last: {raised:?}"
+            );
+        })
+        .run(commands);
+}
+
 /// Raising the strip on coming back to a virtual workspace buries every float
 /// behind the tiles: it raises each visible tile, so a float that sat over
 /// them ends up under all of them. Floats go back over the other tiles
@@ -2373,6 +2748,11 @@ floating = true
         },
     ];
     if layer_behind {
+        // From a tiled window, the first toggle switches to the floating tier
+        // and the second sends floats behind and returns to the tiled tier.
+        commands.push(Event::Command {
+            command: Command::Window(Operation::ToggleFloatingLayer),
+        });
         commands.push(Event::Command {
             command: Command::Window(Operation::ToggleFloatingLayer),
         });
@@ -2413,9 +2793,18 @@ floating = true
 #[test]
 fn switching_back_raises_floats_over_the_tiles_and_under_the_focused_one() {
     let (raised, focused) = raises_after_switching_back(false);
+    let sibling_tiles: Vec<WinID> = raised
+        .iter()
+        .copied()
+        .filter(|&id| id != 9 && id != focused)
+        .collect();
+    assert!(
+        !sibling_tiles.is_empty(),
+        "visible non-focused sibling tiles must be raised too: {raised:?}"
+    );
     assert!(raised.contains(&9), "the float is raised again: {raised:?}");
     assert_eq!(raised.last(), Some(&focused), "focused is raised last");
-    // Every tile but the focused one comes before the float.
+    // Every visible tile other than the focused one comes before the float.
     assert_eq!(
         raised.iter().rev().nth(1),
         Some(&9),
@@ -2425,9 +2814,154 @@ fn switching_back_raises_floats_over_the_tiles_and_under_the_focused_one() {
 
 #[test]
 fn switching_back_leaves_floats_behind_when_the_layer_is() {
-    let (raised, _) = raises_after_switching_back(true);
-    assert!(!raised.is_empty(), "the strip is raised");
+    let (raised, focused) = raises_after_switching_back(true);
+    let sibling_tiles: Vec<WinID> = raised.iter().copied().filter(|&id| id != focused).collect();
+    assert!(
+        !sibling_tiles.is_empty(),
+        "visible non-focused sibling tiles must be raised: {raised:?}"
+    );
+    assert_eq!(raised.last(), Some(&focused), "focused is raised last");
     assert!(!raised.contains(&9), "the float stays behind: {raised:?}");
+}
+
+#[test]
+fn switching_back_with_virtual_workspace_animations_raises_visible_tiles() {
+    let config = Config::try_from(
+        r"
+[options]
+virtual_workspace_animations = true
+
+[bindings]
+",
+    )
+    .expect("config should parse");
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Stay)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(1)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(0)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(5)
+        .on_iteration(2, |_world, state| {
+            let _ = state.take_raised();
+        })
+        .on_iteration(3, |world, state| {
+            let raised = state.take_raised();
+            let mut query = world.query::<(&Window, Has<crate::ecs::FocusedMarker>)>();
+            let focused = query
+                .iter(world)
+                .find_map(|(window, focused)| focused.then_some(window.id()))
+                .expect("a window is focused");
+            assert_eq!(raised.last(), Some(&focused), "focused is raised last");
+            assert!(
+                raised.iter().any(|&id| id != focused),
+                "visible sibling tiles must be raised even when strip unparks via RepositionMarker: {raised:?}"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn switching_back_from_empty_workspace_raises_visible_tiles() {
+    // Switching to an empty virtual workspace keeps focus on workspace 0, so
+    // returning takes the `keeps_focus` branch in `show_active_workspace`.
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::VirtualAdd),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Virtual(Direction::First)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(4)
+        .on_iteration(1, |_world, state| {
+            let _ = state.take_raised();
+        })
+        .on_iteration(2, |world, state| {
+            let raised = state.take_raised();
+            let mut query = world.query::<(&Window, Has<crate::ecs::FocusedMarker>)>();
+            let focused = query
+                .iter(world)
+                .find_map(|(window, focused)| focused.then_some(window.id()))
+                .expect("a window is focused");
+            assert_eq!(raised.last(), Some(&focused), "focused is raised last");
+            assert!(
+                raised.iter().any(|&id| id != focused),
+                "visible sibling tiles must be raised when returning from an empty workspace: {raised:?}"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn switching_back_skips_parked_tabs_when_raising_strip() {
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(true)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ToggleTabbedDisplay),
+        },
+        Event::Command {
+            command: Command::Window(Operation::VirtualAdd),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Virtual(Direction::First)),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(4)
+        .on_iteration(4, |_world, state| {
+            let _ = state.take_raised();
+        })
+        .on_iteration(5, |world, state| {
+            let raised = state.take_raised();
+            let mut strip_q = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+            let parked_entities: Vec<Entity> = {
+                let strip = strip_q.single(world).expect("active strip");
+                strip
+                    .window_iter()
+                    .filter(|&entity| strip.is_parked_tab(entity))
+                    .collect()
+            };
+            let parked: Vec<WinID> = parked_entities
+                .into_iter()
+                .map(|entity| world.get::<Window>(entity).expect("window entity").id())
+                .collect();
+            assert!(
+                !parked.is_empty(),
+                "test setup: stack must have parked tabs"
+            );
+            for id in parked {
+                assert!(
+                    !raised.contains(&id),
+                    "parked tab {id} must not be raised on workspace switch: {raised:?}"
+                );
+            }
+            assert!(
+                raised.len() >= 2,
+                "active tab and visible sibling tile must still be raised: {raised:?}"
+            );
+        })
+        .run(commands);
 }
 
 #[test]
@@ -5347,6 +5881,221 @@ fn observer_registration_recovery(all_failed: bool) {
     );
 }
 
+/// Installs a `WindowManager` mock that accepts newly launched applications and
+/// returns a counter of main-thread accessibility calls made to `pid`.
+fn count_main_thread_calls(harness: &mut TestHarness, pid: Pid) -> impl Fn() -> usize + use<> {
+    use crate::manager::WindowManager;
+
+    let state = harness.mock_state.clone();
+    let mut wm = state.create_window_manager();
+    let apps = state.clone();
+    wm.expect_new_application()
+        .returning(move |process| Ok(apps.create_application(process.pid())));
+    harness.world().insert_resource(WindowManager(Box::new(wm)));
+    move || state.take_app_observes(pid) + state.take_app_reads(pid)
+}
+
+/// Each main-thread call to an application that does not answer holds every
+/// keystroke for the accessibility timeout. After the first one, only worker
+/// threads may ask, and the application is adopted once it answers.
+#[test]
+fn launched_app_that_stops_answering_is_probed_off_the_main_thread() {
+    use crate::ecs::{BProcess, FreshMarker};
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(1));
+    let pid = 44;
+    let state = harness.mock_state.clone();
+    state.spawn_app(pid, "com.example.Busy", "Busy");
+    state.update_app(pid, |app| app.unresponsive = true);
+    state.spawn_window(
+        pid,
+        TEST_WORKSPACE_ID,
+        44,
+        IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
+    );
+    let main_thread_calls = count_main_thread_calls(&mut harness, pid);
+    let process = state.create_process(pid);
+    harness
+        .world()
+        .spawn((BProcess(Box::new(process)), FreshMarker));
+
+    harness.advance(Duration::from_secs(30));
+    assert_eq!(
+        main_thread_calls(),
+        1,
+        "only the first registration may wait on the stuck application"
+    );
+
+    state.update_app(pid, |app| app.unresponsive = false);
+    harness.advance(Duration::from_secs(9));
+    find_window_entity(44, harness.world());
+    main_thread_calls();
+    harness.advance(Duration::from_secs(5));
+    assert_eq!(main_thread_calls(), 0, "an adopted application is settled");
+}
+
+/// The same holds for an application that was already stuck when Paneru started.
+#[test]
+fn running_app_that_stops_answering_is_probed_off_the_main_thread() {
+    let pid = TEST_PROCESS_ID + 1;
+    let mut harness = TestHarness::new().with_app(pid, "com.example.Busy", "Busy", |app| {
+        app.unresponsive = true;
+    });
+    let state = harness.mock_state.clone();
+    state.spawn_window(
+        pid,
+        TEST_WORKSPACE_ID,
+        44,
+        IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
+    );
+    harness.advance(Duration::from_secs(1));
+    state.take_app_reads(pid);
+
+    harness.advance(Duration::from_secs(30));
+    assert_eq!(
+        state.take_app_reads(pid),
+        0,
+        "a stuck application must not be listed on the main thread"
+    );
+
+    state.update_app(pid, |app| app.unresponsive = false);
+    harness.advance(Duration::from_secs(9));
+    find_window_entity(44, harness.world());
+}
+
+/// Failed worker probes must rest with capped backoff instead of spinning
+/// continuously, and stop after a bounded budget while keeping the
+/// `Application` entity alive for focus-based discovery.
+#[test]
+fn unresponsive_app_backs_off_worker_probes_and_eventually_stops() {
+    let pid = TEST_PROCESS_ID + 1;
+    let mut harness = TestHarness::new().with_app(pid, "com.example.Busy", "Busy", |app| {
+        app.unresponsive = true;
+    });
+    let state = harness.mock_state.clone();
+    harness.advance(Duration::from_secs(30));
+
+    let probes_first_30s = state.take_app_probes(pid);
+    assert!(
+        (4..=8).contains(&probes_first_30s),
+        "expected backed-off worker probes in first 30s, got {probes_first_30s}"
+    );
+    assert_eq!(state.take_app_reads(pid), 0);
+
+    // Advance well past the ~2 minute bounded budget.
+    harness.advance(Duration::from_secs(150));
+    state.take_app_probes(pid);
+    state.take_app_observes(pid);
+    state.take_app_reads(pid);
+
+    // Once the budget expires, neither worker probes nor main-thread calls continue,
+    // while the Application entity remains present for focus-based discovery.
+    harness.advance(Duration::from_secs(30));
+    assert_eq!(
+        state.take_app_probes(pid),
+        0,
+        "worker probes must stop once the budget is exhausted"
+    );
+    assert_eq!(
+        state.take_app_observes(pid) + state.take_app_reads(pid),
+        0,
+        "main-thread polling must stay idle after giving up"
+    );
+    let mut apps = harness.world().query::<&crate::manager::Application>();
+    assert!(
+        apps.iter(harness.world()).any(|app| app.pid() == pid),
+        "Application entity should stay alive for focus-based discovery"
+    );
+}
+
+/// When an app answers worker probes (`kAXRoleAttribute`) but main-thread
+/// `observe()` still stalls past the timeout threshold, Paneru must skip
+/// `window_list()` on that tick and stop retrying once the stall cap is reached.
+#[test]
+fn probe_answering_app_that_stalls_observe_skips_window_list_and_caps_retries() {
+    use crate::ecs::{BProcess, FreshMarker};
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(1));
+    let pid = 45;
+    let state = harness.mock_state.clone();
+    state.spawn_app(pid, "com.example.HalfBusy", "HalfBusy");
+    state.update_app(pid, |app| {
+        app.unresponsive = true;
+        app.probe_answers = Some(true);
+        app.observe_delay = Duration::from_millis(105);
+    });
+    let _ = count_main_thread_calls(&mut harness, pid);
+    let process = state.create_process(pid);
+    harness
+        .world()
+        .spawn((BProcess(Box::new(process)), FreshMarker));
+
+    harness.advance(Duration::from_secs(60));
+    assert_eq!(
+        state.take_app_reads(pid),
+        0,
+        "window_list must not run on the main thread when observe() stalled"
+    );
+    assert_eq!(
+        state.take_app_observes(pid),
+        6,
+        "expected 1 initial observe() plus 5 capped stall retries"
+    );
+    assert_eq!(
+        state.take_app_probes(pid),
+        5,
+        "expected 5 worker probes matching the 5 stall retries"
+    );
+
+    // Advancing further must not resume main-thread polling via PendingWindowRecovery
+    // or retry_application_observers.
+    harness.advance(Duration::from_secs(30));
+    assert_eq!(state.take_app_reads(pid), 0);
+    assert_eq!(state.take_app_observes(pid), 0);
+    assert_eq!(state.take_app_probes(pid), 0);
+}
+
+/// Adopting a launched app inside its `FreshMarker` grace period clears
+/// `FreshMarker` right away instead of letting `add_launched_application` do a
+/// redundant main-thread `window_list()` round-trip 200ms later.
+#[test]
+fn adopted_app_removes_fresh_marker_without_redundant_window_list() {
+    use crate::ecs::{BProcess, FreshMarker};
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(1));
+    let pid = 46;
+    let state = harness.mock_state.clone();
+    state.spawn_app(pid, "com.example.SlowLaunch", "SlowLaunch");
+    state.update_app(pid, |app| app.unresponsive = true);
+    state.spawn_window(
+        pid,
+        TEST_WORKSPACE_ID,
+        46,
+        IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
+    );
+    let _ = count_main_thread_calls(&mut harness, pid);
+    let process = state.create_process(pid);
+    harness
+        .world()
+        .spawn((BProcess(Box::new(process)), FreshMarker));
+
+    // Initial observe() times out; still well within the 10s FreshMarker window.
+    harness.advance(Duration::from_millis(500));
+    assert_eq!(state.take_app_reads(pid), 0);
+
+    state.update_app(pid, |app| app.unresponsive = false);
+    harness.advance(Duration::from_secs(3));
+    find_window_entity(46, harness.world());
+    assert_eq!(
+        state.take_app_reads(pid),
+        1,
+        "adoption should list windows once without a follow-up FreshMarker poll"
+    );
+}
+
 /// Exit cleanup must leave a floating window exactly where the user put it,
 /// while a tiled window parked off-screen still comes back onto a display.
 ///
@@ -6598,6 +7347,125 @@ fn stretched_swipe_recovers_on_timeout_and_programmatic_reposition() {
         "programmatic RepositionMarker must cancel active Scrolling"
     );
     assert_eq!(x(&mut harness), 0);
+}
+
+#[test]
+fn duplicate_touchpad_up_after_release_does_not_zero_spring_velocity() {
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            continuous_swipe: Some(false),
+            auto_center: Some(false),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: -0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+        elapsed_secs: Some(0.02),
+    });
+    harness.advance(Duration::from_millis(20));
+    harness.world().write_message(Event::TouchpadUp);
+
+    // Advance past FINGER_LIFT_THRESHOLD (100ms) while still springing back.
+    harness.advance(Duration::from_millis(120));
+    let vel_before = harness
+        .world()
+        .get::<crate::ecs::Scrolling>(strip)
+        .expect("strip still springing back")
+        .velocity;
+    assert!(vel_before.abs() > 0.01, "expected nonzero spring velocity");
+
+    // A duplicate trailing TouchpadUp must not zero the active spring velocity.
+    harness.world().write_message(Event::TouchpadUp);
+    harness.advance(Duration::from_millis(20));
+    let vel_after = harness
+        .world()
+        .get::<crate::ecs::Scrolling>(strip)
+        .expect("strip still springing back")
+        .velocity;
+    assert!(
+        vel_after.abs() > 0.01,
+        "duplicate TouchpadUp must not kill spring velocity (before={vel_before}, after={vel_after})"
+    );
+}
+
+#[test]
+fn gesture_rubber_band_false_clamps_hard_at_strip_edges_and_stops_inertia() {
+    let config = Config::try_from(
+        "[options]\nauto_center = false\n[swipe]\ncontinuous = false\n[swipe.gesture]\nfingers_count = 3\nrubber_band = false\n",
+    )
+    .expect("valid rubber_band=false config");
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(100));
+    let strip = active_strip_entity(harness.world());
+    let x = |harness: &mut TestHarness| harness.world().get::<Position>(strip).expect("strip").x;
+    let right_edge = TEST_DISPLAY_WIDTH - 3 * TEST_WINDOW_WIDTH;
+    assert_eq!(x(&mut harness), 0);
+
+    // Dragging past the left edge (x > 0) stays clamped at 0.
+    harness.world().write_message(Event::TouchpadDown);
+    for _ in 0..5 {
+        harness.world().write_message(Event::Swipe {
+            delta: -0.05,
+            fingers: 3,
+            distance_cm: 0.0,
+            elapsed_secs: Some(0.02),
+        });
+        harness.advance(Duration::from_millis(20));
+        assert_eq!(
+            x(&mut harness),
+            0,
+            "rubber_band = false must never stretch past the left edge"
+        );
+    }
+    harness.world().write_message(Event::TouchpadUp);
+
+    // Hitting the hard edge on release clears velocity and finishes Scrolling promptly.
+    harness.advance(Duration::from_millis(160));
+    assert_eq!(x(&mut harness), 0);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none(),
+        "inertia hitting a clamped edge with rubber_band = false must settle immediately"
+    );
+
+    // Flicking fast toward the right edge stops hard at right_edge without overshooting.
+    harness.world().write_message(Event::TouchpadDown);
+    for _ in 0..8 {
+        harness.world().write_message(Event::Swipe {
+            delta: 0.08,
+            fingers: 3,
+            distance_cm: 0.0,
+            elapsed_secs: Some(0.01),
+        });
+        harness.advance(Duration::from_millis(20));
+        assert!(
+            x(&mut harness) >= right_edge,
+            "rubber_band = false must never stretch past right_edge ({right_edge}), got {}",
+            x(&mut harness)
+        );
+    }
+    harness.world().write_message(Event::TouchpadUp);
+    harness.advance(Duration::from_millis(160));
+    assert_eq!(x(&mut harness), right_edge);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Scrolling>(strip)
+            .is_none(),
+        "Scrolling must clear once clamped at the right edge"
+    );
 }
 
 #[test]

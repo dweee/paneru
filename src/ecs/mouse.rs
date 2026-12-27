@@ -10,9 +10,9 @@ use bevy::time::Time;
 use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
-use super::{ClickFocusMarker, MouseHeldMarker, Timeout};
+use super::{ClickFocusMarker, MouseHeldMarker, Timeout, Unmanaged};
 use crate::config::Config;
-use crate::ecs::focus::PendingFocusLayout;
+use crate::ecs::focus::{PendingFocusLayout, PromoteFloatingLayer};
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::{
@@ -159,6 +159,14 @@ fn mouse_moved_trigger(
         {
             // Resizing is handled by a separate trigger or logic.
             // For now, let's just intercept it here to prevent focus changes during resize.
+            continue;
+        }
+
+        if config
+            .ffm_disable_modifier()
+            .is_some_and(|modifier| modifier.is_held_in(*modifiers))
+        {
+            trace!("mouse moved suppressed by ffm_disable_modifier");
             continue;
         }
 
@@ -339,6 +347,15 @@ fn mouse_down_trigger(
         let Some((_, entity)) = found else {
             continue;
         };
+
+        // Clicking a floating window raises it in macOS even if FFM already
+        // focused it without raising, so mark the floating layer in front.
+        if matches!(
+            ctx.windows.get_managed(entity),
+            Some((_, _, Some(Unmanaged::Floating)))
+        ) {
+            ctx.commands.trigger(PromoteFloatingLayer(None));
+        }
 
         // Stop any ongoing scroll.
         for (strip_entity, _, _, _, _, scroll, active) in &workspaces {

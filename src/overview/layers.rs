@@ -57,6 +57,26 @@ fn text_layer(
     text
 }
 
+/// Computes an aspect-preserving frame for a row's workspace label inside its
+/// `band` rect, scaling uniformly against `base` (the label's built bounds)
+/// so zoom transitions never stretch or squash the text horizontally.
+pub(super) fn row_label_rect(band: &Rect, base: (f64, f64)) -> Rect {
+    let target_h = (LABEL_FONT_SIZE * 1.3).min(band.h).max(1.0);
+    let scale = target_h / base.1.max(1.0);
+    let h = (base.1 * scale).max(1.0);
+    let w = (base.0 * scale).max(1.0);
+    Rect::new(band.x + 4.0, band.y + band.h - h - 2.0, w, h)
+}
+
+/// Linear interpolation between two rects with a 1-point minimum extent so
+/// slight rubber-band overshoots can never produce zero or negative scales.
+pub(super) fn safe_lerp(a: &Rect, b: &Rect, t: f64) -> Rect {
+    let mut rect = a.lerp(b, t);
+    rect.w = rect.w.max(1.0);
+    rect.h = rect.h.max(1.0);
+    rect
+}
+
 /// A row's workspace name, in `rect` (overview points): it stays put
 /// while the overview opens and only fades in.
 pub(super) fn row_label(virtual_index: u32, rect: &Rect, scale: f64) -> Animated {
@@ -724,6 +744,30 @@ impl Animated {
         self.decorate(p);
     }
 
+    /// Places an already-open layer directly at `rect` (zoom-stage scrubbing),
+    /// removing any in-flight animations.
+    pub(super) fn set_open_rect(&self, rect: &Rect) {
+        self.layer.removeAllAnimations();
+        self.apply(rect, self.opacity_at(1.0));
+        self.decorate(1.0);
+    }
+
+    /// Springs an already-open layer from `a` to `b`, storing `target_overview`
+    /// as its new open frame while keeping `rest` untouched for a later close.
+    pub(super) fn animate_between(
+        &mut self,
+        a: &Rect,
+        b: &Rect,
+        target_overview: Rect,
+        spring: &Spring,
+        duration: f64,
+    ) {
+        self.overview = target_overview;
+        let opacity = self.opacity_at(1.0);
+        self.spring_between(a, b, (opacity, opacity), spring, duration);
+        self.decorate(1.0);
+    }
+
     fn spring_between(
         &self,
         a: &Rect,
@@ -774,11 +818,7 @@ impl Animated {
         }
     }
 
-    /// Springs from progress `spring.from` to `spring.to` over `duration` seconds.
-    pub(super) fn animate(&self, spring: &Spring, duration: f64) {
-        let (a, b) = (self.frame(spring.from), self.frame(spring.to));
-        let opacity = (self.opacity_at(spring.from), self.opacity_at(spring.to));
-        self.spring_between(&a, &b, opacity, spring, duration);
+    fn animate_decorations(&self, from_p: f64, to_p: f64, spring: &Spring, duration: f64) {
         if let Some(outline) = &self.outline {
             outline.removeAllAnimations();
         }
@@ -790,16 +830,41 @@ impl Animated {
                 return;
             }
             let at = |p: f64| start + full * p.clamp(0.0, 1.0);
-            set_key_path(layer, key, at(spring.to));
+            set_key_path(layer, key, at(to_p));
             let grow = spring_anim(
                 key,
-                &ns_number(at(spring.from)),
-                &ns_number(at(spring.to)),
+                &ns_number(at(from_p)),
+                &ns_number(at(to_p)),
                 spring,
                 duration,
             );
             layer.addAnimation_forKey(&grow, Some(key));
         });
+    }
+
+    /// Springs from progress `spring.from` to `spring.to` over `duration` seconds.
+    pub(super) fn animate(&self, spring: &Spring, duration: f64) {
+        let (a, b) = (self.frame(spring.from), self.frame(spring.to));
+        let opacity = (self.opacity_at(spring.from), self.opacity_at(spring.to));
+        self.spring_between(&a, &b, opacity, spring, duration);
+        self.animate_decorations(spring.from, spring.to, spring, duration);
+    }
+
+    /// Retargets a mid-open layer (currently at `open_p` along `rest -> overview`)
+    /// straight to `target_overview` along `spring`, preserving `rest` for a later
+    /// close while finishing opacity and decoration transitions to `1.0`.
+    pub(super) fn animate_from_open(
+        &mut self,
+        open_p: f64,
+        target_overview: Rect,
+        spring: &Spring,
+        duration: f64,
+    ) {
+        let from = self.frame(open_p);
+        self.overview = target_overview;
+        let opacity = (self.opacity_at(open_p), self.opacity_at(1.0));
+        self.spring_between(&from, &target_overview, opacity, spring, duration);
+        self.animate_decorations(open_p, 1.0, spring, duration);
     }
 
     /// Moves the open (and rest) frame to new targets, springing from where
@@ -1226,6 +1291,56 @@ mod tests {
                 (x_after_rev - x_before_rev).abs() < 1e-6
                     && (vx_after_rev - vx_before_rev).abs() < 1e-6,
                 "direction reversal jumped from ({x_before_rev:.2}, {vx_before_rev:.1}) to ({x_after_rev:.2}, {vx_after_rev:.1})"
+            );
+        });
+    }
+
+    #[test]
+    fn row_label_rect_scales_uniformly_when_band_shrinks_and_widens() {
+        let base_h = LABEL_FONT_SIZE * 1.3;
+        let base = (692.0, base_h);
+        // Normal band: 1:1 scale, exact match with initial row_label placement.
+        let normal_band = Rect::new(450.0, 48.0, 700.0, 26.0);
+        let normal = row_label_rect(&normal_band, base);
+        assert!((normal.w / base.0 - 1.0).abs() < 1e-9);
+        assert!((normal.h / base.1 - 1.0).abs() < 1e-9);
+        assert!((normal.x - 454.0).abs() < 1e-9);
+
+        // Fit-all band: wider horizontally, shorter vertically -> uniform scale.
+        let fit_band = Rect::new(24.0, 30.0, 1500.0, 13.0);
+        let fit = row_label_rect(&fit_band, base);
+        let sx = fit.w / base.0;
+        let sy = fit.h / base.1;
+        assert!(
+            (sx - sy).abs() < 1e-9,
+            "label must not stretch: {sx} vs {sy}"
+        );
+        assert!((fit.h - 13.0).abs() < 1e-9);
+        assert!((fit.x - 28.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn animate_from_open_preserves_rest_and_retargets_mid_open_layer() {
+        with_headless_ca(|| {
+            let rest = Rect::new(0.0, 0.0, 1000.0, 800.0);
+            let normal = Rect::new(200.0, 100.0, 500.0, 400.0);
+            let fit = Rect::new(50.0, 40.0, 250.0, 200.0);
+            let mut card = Animated::new(CALayer::new(), rest, normal, (0.0, 1.0));
+            let spring = Spring::new(0.0, 1.0, 0.0, SPRING_RESPONSE);
+            let duration = spring.visible_duration();
+
+            card.animate_from_open(0.4, fit, &spring, duration);
+
+            assert_eq!(card.rest, rest, "rest frame must remain intact for close");
+            assert_eq!(card.overview, fit, "overview target must switch to fit-all");
+            assert!((f64::from(card.layer.opacity()) - 1.0).abs() < 1e-6);
+            assert!(
+                unsafe { card.layer.animationForKey(ns_string!("position")) }.is_some(),
+                "position spring must animate from the mid-open frame to fit-all"
+            );
+            assert!(
+                unsafe { card.layer.animationForKey(ns_string!("opacity")) }.is_some(),
+                "opacity spring must finish from mid-open opacity to 1.0"
             );
         });
     }

@@ -17,7 +17,7 @@ use tracing::{Level, instrument};
 use crate::commands::{Command, Direction, Operation};
 use crate::config::Config;
 use crate::config::swipe::{SwipeGestureDirection, focus_direction};
-use crate::ecs::layout::LayoutStrip;
+use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::params::{ActiveDisplay, Windows};
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
@@ -28,7 +28,6 @@ use bevy::ecs::schedule::common_conditions::on_message;
 
 use crate::events::{Event, InputEvent};
 use crate::manager::{Window, WindowManager};
-use crate::platform::Modifiers;
 use crate::util::round_px;
 
 pub struct ScrollEventsPlugin;
@@ -311,7 +310,7 @@ fn paging_gesture(
     let current_config = config.swipe_paging_config();
     if state.config.as_ref() != Some(&current_config) {
         state.reset();
-        state.config = Some(current_config.clone());
+        state.config = Some(current_config);
     }
     if !current_config.0 {
         return;
@@ -353,7 +352,7 @@ fn paging_gesture(
                     continue;
                 }
                 commands.entity(*active_workspace).try_remove::<Scrolling>();
-                state.earn_steps(current_config.3, current_config.2.clone());
+                state.earn_steps(current_config.3, current_config.2);
             }
             Event::Swipe { .. } => state.reset(),
             _ => {}
@@ -546,7 +545,7 @@ pub(super) fn swiping_timeout(
                 if let Some(point) = window_manager.cursor_position() {
                     commands.trigger(SendMessageTrigger(Event::MouseMoved {
                         point,
-                        modifiers: Modifiers::empty(),
+                        modifiers: window_manager.current_modifiers(),
                     }));
                 }
             }
@@ -580,7 +579,7 @@ fn apply_inertia(
 
 #[instrument(level = Level::TRACE, skip_all)]
 fn apply_snap_force(
-    mut strip: Single<(&LayoutStrip, &Position, &mut Scrolling)>,
+    mut strip: Single<(&LayoutStrip, &Position, &mut Scrolling), With<ActiveWorkspaceMarker>>,
     active_display: ActiveDisplay,
     windows: Windows,
     config: Res<Config>,
@@ -603,8 +602,8 @@ fn apply_snap_force(
     }
 
     let target_offset = strip
-        .all_columns()
-        .into_iter()
+        .columns()
+        .filter_map(Column::top)
         .filter_map(|entity| {
             windows
                 .layout_position(entity)
@@ -656,7 +655,7 @@ fn update_scrolling_bounds(
 
 #[instrument(level = Level::TRACE, skip_all)]
 fn scrolling_integrator(
-    mut strip: Single<&mut Scrolling, With<LayoutStrip>>,
+    mut strip: Single<&mut Scrolling, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>,
     time: Res<Time>,
     active_display: ActiveDisplay,
     config: Res<Config>,
@@ -688,26 +687,29 @@ fn scrolling_integrator(
 
 #[instrument(level = Level::TRACE, skip_all)]
 fn apply_scrolling_constraints(
-    mut strip: ScrollingStrip,
+    strip: ScrollingStrip,
     active_display: ActiveDisplay,
     config: Res<Config>,
 ) {
     let viewport = active_display.actual_bounds(&config);
-    let (ref mut position, ref mut scroll) = *strip;
+    let (mut position, mut scroll) = strip.into_inner();
     let Some(ends) = scroll.ends else {
         return;
     };
-    if scroll.rubber_band {
+    let next_x = if scroll.rubber_band {
         let shown = scroll.past_end().map_or(scroll.position, |end| {
             end + rubber_band(scroll.position - end, f64::from(viewport.width().max(1)))
         });
-        position.x = round_px(shown);
+        round_px(shown)
     } else {
         if !scroll.is_user_swiping && end_past(scroll.position, ends).is_some() {
             scroll.velocity = 0.0;
         }
         scroll.position = scroll.position.clamp(ends.0, ends.1);
-        position.x = round_px(scroll.position);
+        round_px(scroll.position)
+    };
+    if position.x != next_x {
+        position.x = next_x;
     }
 }
 

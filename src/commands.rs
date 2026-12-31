@@ -18,7 +18,6 @@ mod query;
 
 use crate::config::Config;
 use crate::config::snippet::{RuleSubject, SnippetDialect, window_rule_snippet};
-use crate::ecs::display::FloatingLayer;
 use crate::ecs::drag::ColumnInTransit;
 use crate::ecs::focus::{FocusHistory, PageHapticRequest, PromoteFloatingLayer};
 use crate::ecs::layout::{
@@ -164,7 +163,9 @@ pub fn register_commands(app: &mut bevy::app::App) {
     app.init_resource::<crate::ecs::script_state::ScriptStateStore>();
     app.add_systems(
         PreUpdate,
-        crate::ecs::script_state::script_state_handler.in_set(crate::ecs::PreUpdateSet::Dispatch),
+        crate::ecs::script_state::script_state_handler
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>),
     );
     app.add_systems(
         PreUpdate,
@@ -182,7 +183,6 @@ pub fn register_commands(app: &mut bevy::app::App) {
             balance_strip,
             manage_window,
             stack_windows_handler,
-            command_move_focus,
             command_focus_unmanaged,
             command_focus_managed,
             command_raise_floating,
@@ -191,9 +191,17 @@ pub fn register_commands(app: &mut bevy::app::App) {
             snap_window,
         )
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
-            .after(OverviewInput),
+            .after(OverviewInput)
+            .run_if(on_message::<Event>),
     );
-    // A separate registration because the tuple above is already at Bevy's
+    app.add_systems(
+        PreUpdate,
+        command_move_focus
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .after(OverviewInput)
+            .run_if(on_message::<Event>.or_eager(on_message::<PageFocusRequest>)),
+    );
+    // A separate registration because the tuple above is near Bevy's
     // 20-system limit.
     //
     // A default dialect so the mock harness has one; the real app overwrites it
@@ -208,7 +216,8 @@ pub fn register_commands(app: &mut bevy::app::App) {
             expel_windows_handler,
         )
             .in_set(crate::ecs::PreUpdateSet::Dispatch)
-            .after(OverviewInput),
+            .after(OverviewInput)
+            .run_if(on_message::<Event>),
     );
     app.add_systems(
         PreUpdate,
@@ -414,23 +423,27 @@ pub(crate) fn visible_floating_entities(
     workspace_id: WorkspaceId,
     display_bounds: IRect,
 ) -> Vec<Entity> {
+    let candidates: Vec<(crate::platform::WinID, Entity)> = windows
+        .floating_iter()
+        .filter_map(|(window, entity)| {
+            let frame = windows.frame(entity)?;
+            (!display_bounds.intersect(frame).is_empty()).then_some((window.id(), entity))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
     let workspace_window_ids: std::collections::HashSet<_> = window_manager
         .windows_in_workspace(workspace_id)
         .ok()
         .map(|ids| ids.into_iter().collect())
         .unwrap_or_default();
 
-    windows
-        .iter()
-        .filter_map(|(_, entity)| {
-            let (window, _, Some(Unmanaged::Floating)) = windows.get_managed(entity)? else {
-                return None;
-            };
-            if !workspace_window_ids.contains(&window.id()) {
-                return None;
-            }
-            let frame = windows.frame(entity)?;
-            (!display_bounds.intersect(frame).is_empty()).then_some(entity)
+    candidates
+        .into_iter()
+        .filter_map(|(window_id, entity)| {
+            workspace_window_ids.contains(&window_id).then_some(entity)
         })
         .collect()
 }
@@ -698,6 +711,28 @@ fn focus_from_fullscreen(
     }
 }
 
+fn select_floating_target(
+    focus_history: &FocusHistory,
+    workspace_id: WorkspaceId,
+    visible_floats: &[Entity],
+) -> Option<Entity> {
+    focus_history
+        .last_floating(workspace_id)
+        .filter(|entity| visible_floats.contains(entity))
+        .or_else(|| visible_floats.first().copied())
+}
+
+fn select_managed_target(
+    focus_history: &FocusHistory,
+    workspace_id: WorkspaceId,
+    active_strip: &LayoutStrip,
+) -> Option<Entity> {
+    focus_history
+        .last_managed(workspace_id)
+        .filter(|entity| active_strip.contains(*entity))
+        .or_else(|| active_strip.first())
+}
+
 fn command_focus_unmanaged(
     mut messages: WindowCommands,
     windows: Windows,
@@ -717,14 +752,8 @@ fn command_focus_unmanaged(
     let workspace_id = active_display.active_strip().id();
     let visible_floats =
         visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-    let is_visible_float = |entity: Entity| -> bool { visible_floats.contains(&entity) };
 
-    let target = focus_history
-        .last_floating(workspace_id)
-        .filter(|entity| is_visible_float(*entity))
-        .or_else(|| visible_floats.into_iter().next());
-
-    if let Some(entity) = target {
+    if let Some(entity) = select_floating_target(&focus_history, workspace_id, &visible_floats) {
         commands.focus_entity(entity, true);
     }
 }
@@ -745,12 +774,7 @@ fn command_focus_managed(
     let active_strip = active_display.active_strip();
     let workspace_id = active_strip.id();
 
-    let target = focus_history
-        .last_managed(workspace_id)
-        .filter(|entity| active_strip.contains(*entity))
-        .or_else(|| active_strip.all_columns().into_iter().next());
-
-    if let Some(entity) = target {
+    if let Some(entity) = select_managed_target(&focus_history, workspace_id, active_strip) {
         commands.focus_entity(entity, true);
         commands.reshuffle_around(entity);
     }
@@ -808,10 +832,7 @@ fn command_raise_floating(
             .filter(|&entity| !active_strip.contains(entity))
             .collect();
 
-    let target = focus_history
-        .last_floating(workspace_id)
-        .filter(|entity| visible_floats.contains(entity))
-        .or_else(|| visible_floats.first().copied());
+    let target = select_floating_target(&focus_history, workspace_id, &visible_floats);
 
     if target.is_some() {
         commands.trigger(PromoteFloatingLayer(Some(workspace_id)));
@@ -826,8 +847,7 @@ fn command_raise_floating(
 fn command_toggle_floating_layer(
     mut messages: WindowCommands,
     active_display: ActiveDisplay,
-    mut floating_layers: Query<&mut FloatingLayer>,
-    focus_history: Res<FocusHistory>,
+    mut focus_history: ResMut<FocusHistory>,
     window_manager: Res<WindowManager>,
     windows: Windows,
     mut commands: Commands,
@@ -850,48 +870,20 @@ fn command_toggle_floating_layer(
             .into_iter()
             .filter(|&entity| !active_strip.contains(entity))
             .collect();
-    let floating_target = focus_history
-        .last_floating(workspace_id)
-        .filter(|entity| visible_floats.contains(entity))
-        .or_else(|| visible_floats.first().copied());
-    let managed_target = focus_history
-        .last_managed(workspace_id)
-        .filter(|entity| active_strip.contains(*entity))
-        .or_else(|| active_strip.all_columns().into_iter().next());
+    let floating_target = select_floating_target(&focus_history, workspace_id, &visible_floats);
+    let managed_target = select_managed_target(&focus_history, workspace_id, active_strip);
 
     // When both tiers exist on this workspace, switch directly to the opposite
     // tier of the currently focused window (one press in either direction, even
     // after manual focus via click, Cmd-Tab, or FFM). Fall back to flipping
-    // `FloatingLayer` when one tier is empty or focus lives elsewhere.
+    // the remembered layer state when one tier is empty or focus lives elsewhere.
     let desired_front = match windows.focused().map(|(_, entity)| entity) {
         Some(entity) if visible_floats.contains(&entity) && managed_target.is_some() => Some(false),
         Some(entity) if active_strip.contains(entity) && floating_target.is_some() => Some(true),
         _ => None,
     };
 
-    let floating_front = floating_layers
-        .iter_mut()
-        .find_map(|mut layer| {
-            if layer.workspace_id == workspace_id {
-                match desired_front {
-                    Some(front) => layer.front = front,
-                    None => layer.flip(),
-                }
-                Some(layer.front)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| {
-            // Started in front, so flipping puts it behind unless overridden.
-            let mut layer = FloatingLayer::new(workspace_id);
-            match desired_front {
-                Some(front) => layer.front = front,
-                None => layer.flip(),
-            }
-            commands.spawn((layer, ChildOf(active_display.entity())));
-            layer.front
-        });
+    let floating_front = focus_history.toggle_floating_front(workspace_id, desired_front);
 
     if floating_front {
         raise_floating_tier(floating_target, visible_floats, &mut commands);
@@ -932,53 +924,91 @@ fn command_swap_focus(
         return;
     };
 
-    let active_strip = active_display.active_strip();
-    let mut handler = || {
+    enum SwapPlan {
+        Stack {
+            index: usize,
+            pos_a: usize,
+            pos_b: usize,
+        },
+        Columns {
+            index: usize,
+            new_index: usize,
+        },
+    }
+
+    let strip_ref = active_display.strip();
+    let plan = (|| {
         let (_, current) = windows.focused()?;
-        let index = active_strip.index_of(current).ok()?;
+        let index = strip_ref.index_of(current).ok()?;
         // Reordering tabs North/South is invisible (only the active tab is
         // shown), so fall through to the cross-display fallback instead.
         if matches!(direction, Direction::North | Direction::South)
-            && active_strip.is_tabbed_display(current)
+            && strip_ref.is_tabbed_display(current)
         {
             return None;
         }
-        let other_window = get_window_in_direction(direction, current, active_strip)?;
-        let new_index = active_strip.index_of(other_window).ok()?;
+        let other_window = get_window_in_direction(direction, current, strip_ref)?;
+        let new_index = strip_ref.index_of(other_window).ok()?;
         debug!(
             "swap {direction:?}: current={current} idx={index}, other={other_window} idx={new_index}, strip_len={}",
-            active_strip.len()
+            strip_ref.len()
         );
-
-        if index == new_index
-            && let Some(Column::Stack(stack)) = active_strip.get_column_mut(index)
-        {
+        if index == new_index {
+            let Column::Stack(stack) = strip_ref.get(index).ok()? else {
+                return None;
+            };
             let pos_a = stack.iter().position(|i| i.contains(current))?;
             let pos_b = stack.iter().position(|i| i.contains(other_window))?;
-            stack.swap(pos_a, pos_b);
-        } else if index < new_index {
-            (index..new_index).for_each(|idx| active_strip.swap(idx, idx + 1));
+            Some((
+                current,
+                SwapPlan::Stack {
+                    index,
+                    pos_a,
+                    pos_b,
+                },
+            ))
         } else {
-            (new_index..index)
-                .rev()
-                .for_each(|idx| active_strip.swap(idx, idx + 1));
+            Some((current, SwapPlan::Columns { index, new_index }))
         }
-        Some(current)
-    };
+    })();
+
+    let swapped = plan.map(|(current, plan)| {
+        let active_strip = active_display.active_strip();
+        match plan {
+            SwapPlan::Stack {
+                index,
+                pos_a,
+                pos_b,
+            } => {
+                if let Some(Column::Stack(stack)) = active_strip.get_column_mut(index) {
+                    stack.swap(pos_a, pos_b);
+                }
+            }
+            SwapPlan::Columns { index, new_index } => {
+                if index < new_index {
+                    (index..new_index).for_each(|idx| active_strip.swap(idx, idx + 1));
+                } else {
+                    (new_index..index)
+                        .rev()
+                        .for_each(|idx| active_strip.swap(idx, idx + 1));
+                }
+            }
+        }
+        current
+    });
 
     // Keep the focused window on-screen, but don't anchor it: if its new
     // layout slot is already visible with the strip where it is, the strip
     // stays put and per-window animation slides the window into the slot.
     // Only when the slot would fall off the edge does the strip scroll —
     // and only by the shortfall.
-    let swapped = handler();
     if let Some(window) = swapped {
         commands.ensure_visible(window);
     } else {
         debug!(
             "swap {direction:?}: handler returned None (focused={:?}, strip_len={})",
             windows.focused().map(|(_, e)| e),
-            active_strip.len()
+            active_display.strip().len()
         );
     }
 
@@ -1075,6 +1105,42 @@ fn command_center_window(
     }
 }
 
+/// Selects the next preset ratio in `direction` from ascending `presets`, using
+/// a `0.05` dead-band so floating-point noise never re-picks the current preset.
+fn next_preset_ratio(
+    presets: &[f64],
+    current_ratio: f64,
+    direction: ResizeDirection,
+    cycle: bool,
+) -> f64 {
+    let fallback = *presets.first().unwrap_or(&0.5);
+    match direction {
+        ResizeDirection::Grow => presets
+            .iter()
+            .copied()
+            .find(|&r| r > current_ratio + 0.05)
+            .unwrap_or_else(|| {
+                if cycle {
+                    fallback
+                } else {
+                    *presets.last().unwrap_or(&fallback)
+                }
+            }),
+        ResizeDirection::Shrink => presets
+            .iter()
+            .rev()
+            .copied()
+            .find(|&r| r < current_ratio - 0.05)
+            .unwrap_or_else(|| {
+                if cycle {
+                    *presets.last().unwrap_or(&fallback)
+                } else {
+                    fallback
+                }
+            }),
+    }
+}
+
 /// Resizes the focused window to the next or previous preset column width, or
 /// by one `window_resize_step` of the viewport width.
 ///
@@ -1121,33 +1187,12 @@ fn resize_window(
     let pending_width = windows.moving_frame(entity).unwrap_or(frame).width();
     let current_ratio = f64::from(pending_width) / f64::from(viewport.width());
     let widths = config.preset_column_widths();
-    let fallback = *widths.first().unwrap_or(&0.5);
     let cycle = config.window_resize_cycle();
     let next_ratio = match operation {
         Operation::SetWidth(ratio) if ratio.is_finite() && *ratio > 0.0 => *ratio,
-        Operation::Resize(ResizeDirection::Grow) => widths
-            .iter()
-            .copied()
-            .find(|&r| r > current_ratio + 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    fallback
-                } else {
-                    *widths.last().unwrap_or(&fallback)
-                }
-            }),
-        Operation::Resize(ResizeDirection::Shrink) => widths
-            .iter()
-            .rev()
-            .copied()
-            .find(|&r| r < current_ratio - 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    *widths.last().unwrap_or(&fallback)
-                } else {
-                    fallback
-                }
-            }),
+        Operation::Resize(direction) => {
+            next_preset_ratio(&widths, current_ratio, *direction, cycle)
+        }
         Operation::ResizeStep(direction) => {
             let step = config.window_resize_step();
             step_ratio(current_ratio, *direction, step, step)
@@ -1266,37 +1311,13 @@ fn resize_window_vertical(
     let viewport = active_display.actual_bounds(&config);
     let current_ratio = f64::from(frame.height()) / f64::from(viewport.height());
     let heights = config.preset_stack_heights();
-    let fallback = *heights.first().unwrap_or(&0.5);
     let cycle = config.window_resize_cycle();
-    // The presets are assumed sorted ascending, and the `0.05` dead-band keeps
-    // float noise from re-selecting the preset the window is already at.
-    let next_ratio = match direction {
+    let next_ratio = if stepped {
         // The vertical floor is `MIN_WINDOW_HEIGHT` enforced below, so use 0.0
         // here to avoid stranding a large `window_resize_step` above it.
-        _ if stepped => step_ratio(current_ratio, direction, config.window_resize_step(), 0.0),
-        ResizeDirection::Grow => heights
-            .iter()
-            .copied()
-            .find(|&r| r > current_ratio + 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    fallback
-                } else {
-                    *heights.last().unwrap_or(&fallback)
-                }
-            }),
-        ResizeDirection::Shrink => heights
-            .iter()
-            .rev()
-            .copied()
-            .find(|&r| r < current_ratio - 0.05)
-            .unwrap_or_else(|| {
-                if cycle {
-                    *heights.last().unwrap_or(&fallback)
-                } else {
-                    fallback
-                }
-            }),
+        step_ratio(current_ratio, direction, config.window_resize_step(), 0.0)
+    } else {
+        next_preset_ratio(&heights, current_ratio, direction, cycle)
     };
     let new_height = round_px(next_ratio * f64::from(viewport.height()))
         .clamp(MIN_WINDOW_HEIGHT, pair - MIN_WINDOW_HEIGHT);
@@ -1344,14 +1365,8 @@ fn full_width_window(
         commands.resize_entity(entity, bounds);
         commands.reshuffle_around(entity);
     } else {
-        let strip = active_display.active_strip();
-        if strip
-            .index_of(entity)
-            .ok()
-            .and_then(|idx| strip.get(idx).ok())
-            .is_some_and(|col| matches!(col, Column::Stack(_)))
-        {
-            _ = strip.unstack(entity);
+        if active_display.strip().can_unstack(entity) {
+            _ = active_display.active_strip().unstack(entity);
         }
         // FullWidthMarker restores against the usable viewport, whereas
         // WidthRatio is maintained against the display's raw bounds.
@@ -1378,7 +1393,6 @@ fn manage_window(
     mut messages: WindowCommands,
     windows: Windows,
     apps: Query<&Application>,
-    mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| matches!(op, Operation::Manage))
@@ -1398,8 +1412,8 @@ fn manage_window(
     // window the engine does not manage. Only skip when macOS reports another
     // window, so an app too busy to answer can still float its window.
     let focused_elsewhere = windows
-        .find_parent(window.id())
-        .and_then(|(_, _, parent)| apps.get(parent).ok())
+        .parent(entity)
+        .and_then(|parent| apps.get(parent).ok())
         .is_some_and(|app| {
             !app.is_frontmost() || app.focused_window_id().is_ok_and(|id| id != window.id())
         });
@@ -1415,30 +1429,14 @@ fn manage_window(
         window.id(),
         unmanaged.is_some()
     );
-    let was_unmanaged = unmanaged.is_some();
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
-        if was_unmanaged {
+        if unmanaged.is_some() {
+            // `window_managed_trigger` (`On<Remove<Unmanaged>>`) handles
+            // reinsertion into the strip and reshuffling.
             entity_commands.try_remove::<Unmanaged>();
         } else {
             entity_commands.try_insert(Unmanaged::Floating);
         }
-    }
-
-    // Going floating -> managed only flips the component. Nothing else in
-    // the pipeline reinserts the window into a strip, so if it had been
-    // stripped of membership (spawn-floating path in window_unmanaged_trigger
-    // strip.removes; orphan rescue in find_orphaned_workspaces despawns the
-    // strip) the toggle is invisible — the window stays where it floated
-    // and the user thinks the keybind is broken. Append to the active
-    // strip and reshuffle so the layout pipeline tiles it.
-    if was_unmanaged
-        && !workspaces.iter().any(|(strip, _)| strip.contains(entity))
-        && let Some(mut strip) = workspaces
-            .iter_mut()
-            .find_map(|(strip, active)| active.then_some(strip))
-    {
-        strip.append(entity);
-        commands.reshuffle_around(entity);
     }
 }
 
@@ -1461,8 +1459,7 @@ fn copy_window_rule(
 
     let Some((window, app)) = windows
         .focused()
-        .and_then(|(window, _)| windows.find_parent(window.id()))
-        .and_then(|(window, _, app_entity)| Some((window, apps.get(app_entity).ok()?)))
+        .and_then(|(window, entity)| Some((window, apps.get(windows.parent(entity)?).ok()?)))
     else {
         debug!("no focused window to copy a rule for");
         return;
@@ -1751,8 +1748,7 @@ fn mouse_to_next_display(
 
     let visible_width = |frame: IRect| other.bounds().intersect(frame).width();
     let Some((frame, entity)) = other_strip
-        .all_windows()
-        .into_iter()
+        .window_iter()
         .filter(|&entity| !other_strip.is_parked_tab(entity))
         .filter_map(|entity| windows.frame(entity).zip(Some(entity)))
         .max_by(|left, right| {
@@ -2014,6 +2010,15 @@ pub fn stack_windows_handler(
         .and_then(|(_, entity)| windows.get_managed(entity))
         && unmanaged.is_none()
     {
+        let strip_ref = active_display.strip();
+        let can_change = if *stack {
+            strip_ref.can_stack(entity)
+        } else {
+            strip_ref.can_unstack(entity)
+        };
+        if !can_change {
+            return;
+        }
         if windows.full_width(entity).is_some()
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
@@ -2309,9 +2314,8 @@ fn print_internal_state_handler(
             .filter(|child| child.0.parent() == display_entity)
         {
             let windows = strip
-                .all_windows()
-                .iter()
-                .filter_map(|entity| windows.get(*entity).ok())
+                .window_iter()
+                .filter_map(|entity| windows.get(entity).ok())
                 .inspect(|(_, entity, _, _)| {
                     seen.insert(*entity);
                 })

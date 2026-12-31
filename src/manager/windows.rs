@@ -1,23 +1,24 @@
 use accessibility_sys::{
     AXUIElementCreateApplication, AXUIElementRef, AXValueCreate, AXValueGetValue,
-    kAXErrorAttributeUnsupported, kAXErrorInvalidUIElement, kAXErrorNoValue, kAXErrorSuccess,
-    kAXFloatingWindowSubrole, kAXPositionAttribute, kAXRaiseAction, kAXRoleAttribute,
-    kAXSizeAttribute, kAXStandardWindowSubrole, kAXUnknownRole, kAXUnknownSubrole,
-    kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
+    kAXErrorAttributeUnsupported, kAXErrorCannotComplete, kAXErrorInvalidUIElement,
+    kAXErrorNoValue, kAXErrorSuccess, kAXFloatingWindowSubrole, kAXPositionAttribute,
+    kAXRaiseAction, kAXRoleAttribute, kAXSizeAttribute, kAXStandardWindowSubrole, kAXUnknownRole,
+    kAXUnknownSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
 };
 use bevy::ecs::component::Component;
 use bevy::math::IRect;
+use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
-    kCFBooleanFalse, kCFBooleanTrue,
+    CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGRect, CGSize, kCFBooleanFalse,
+    kCFBooleanTrue,
 };
 use std::collections::{HashMap, VecDeque};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 use stdext::function_name;
@@ -31,7 +32,8 @@ use super::skylight::{
 };
 use crate::config::Config;
 use crate::errors::{Error, Result};
-use crate::manager::{Origin, Size, irect_from};
+use crate::manager::position_writer::{PositionWrite, WriteOutcome};
+use crate::manager::{Origin, Size, irect_from, origin_to};
 use crate::platform::{OSStatus, Pid, ProcessSerialNumber, WinID, macos_major_version};
 use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
 
@@ -220,6 +222,9 @@ struct EnhancedUiState {
     off_until: Option<Instant>,
     /// Retained after a failed restoration so our own false value isn't cached.
     restore_pending: bool,
+    /// Set while a non-forced deferred restoration task is queued or running on
+    /// `AsyncComputeTaskPool`, so the main loop neither spins nor spawns duplicates.
+    restore_in_flight: bool,
     /// The restoration owed once no operation has run for
     /// [`ENHANCED_UI_RESTORE_DELAY`], and when it becomes due.
     deferred_restore: Option<(Instant, RestoreFn)>,
@@ -232,6 +237,7 @@ impl std::fmt::Debug for EnhancedUiState {
             .field("unsupported", &self.unsupported)
             .field("off_until", &self.off_until)
             .field("restore_pending", &self.restore_pending)
+            .field("restore_in_flight", &self.restore_in_flight)
             .field(
                 "deferred_restore",
                 &self.deferred_restore.as_ref().map(|(due, _)| due),
@@ -293,24 +299,53 @@ impl EnhancedUiState {
     }
 
     /// Runs the deferred restoration once it is due (or at once when `force`).
-    /// Returns `true` while one is still waiting.
-    fn flush(&mut self, now: Instant, force: bool) -> (bool, Result<()>) {
+    fn flush(&mut self, now: Instant, force: bool) -> Result<()> {
         let due = self
             .deferred_restore
             .as_ref()
             .is_some_and(|(due, _)| force || now >= *due);
         if !due {
-            return (self.deferred_restore.is_some(), Ok(()));
+            return Ok(());
         }
         let Some((_, restore)) = self.deferred_restore.take() else {
-            return (false, Ok(()));
+            return Ok(());
         };
         let result = restore();
         if result.is_ok() {
             self.restore_pending = false;
         }
-        (false, result)
+        result
     }
+}
+
+fn try_lock_recover<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+struct ClearRestoreInFlight<'a>(&'a mut EnhancedUiState);
+
+impl Drop for ClearRestoreInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.restore_in_flight = false;
+    }
+}
+
+fn flush_enhanced_ui_state(pid: Pid, state: &mut EnhancedUiState, now: Instant, force: bool) {
+    let had_restore = state.deferred_restore.is_some();
+    let result = state.flush(now, force);
+    if had_restore && state.deferred_restore.is_none() {
+        trace!(
+            target: "paneru::ax_diagnostics",
+            pid,
+            restore_pending = state.restore_pending,
+            "ran deferred enhanced UI restoration"
+        );
+    }
+    let _ = result.inspect_err(|err| warn!(pid, "error restoring enhanced UI: {err}"));
 }
 
 /// Owns one acquisition, without keeping the PID lock across window operations.
@@ -365,11 +400,12 @@ pub(crate) fn enhanced_ui_restore_pending() -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .any(|state| {
-            state.try_lock().is_ok_and(|state| {
-                state
-                    .deferred_restore
-                    .as_ref()
-                    .is_some_and(|(due, _)| now >= *due)
+            try_lock_recover(state).is_some_and(|state| {
+                !state.restore_in_flight
+                    && state
+                        .deferred_restore
+                        .as_ref()
+                        .is_some_and(|(due, _)| now >= *due)
             })
         })
 }
@@ -383,7 +419,11 @@ pub(crate) fn next_enhanced_ui_restore_timeout_ms() -> Option<u32> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .filter_map(|state| {
-            let due = state.try_lock().ok()?.deferred_restore.as_ref()?.0;
+            let state = try_lock_recover(state)?;
+            if state.restore_in_flight {
+                return None;
+            }
+            let due = state.deferred_restore.as_ref()?.0;
             let remaining = due.saturating_duration_since(now).as_millis();
             Some(u32::try_from(remaining).unwrap_or(u32::MAX).max(1))
         })
@@ -393,6 +433,11 @@ pub(crate) fn next_enhanced_ui_restore_timeout_ms() -> Option<u32> {
 /// Restores `AXEnhancedUserInterface` on every app whose last window operation
 /// finished more than [`ENHANCED_UI_RESTORE_DELAY`] ago, or on all of them when
 /// `force` (on exit, so no app is left with the flag disabled).
+///
+/// Non-forced restorations are dispatched off the main thread onto
+/// `AsyncComputeTaskPool` so a hung app's AX timeout cannot stall `CGEventTap`.
+/// Unless forced, skips apps whose lock another thread holds or that already
+/// have a restoration in flight.
 pub(crate) fn restore_deferred_enhanced_ui(force: bool) {
     let now = Instant::now();
     let states = ENHANCED_UI_STATES
@@ -401,29 +446,48 @@ pub(crate) fn restore_deferred_enhanced_ui(force: bool) {
         .iter()
         .filter(|(_, state)| {
             force
-                || state.try_lock().map_or(true, |s| {
-                    s.deferred_restore
-                        .as_ref()
-                        .is_some_and(|(due, _)| now >= *due)
+                || try_lock_recover(state).is_some_and(|s| {
+                    !s.restore_in_flight
+                        && s.deferred_restore
+                            .as_ref()
+                            .is_some_and(|(due, _)| now >= *due)
                 })
         })
         .map(|(pid, state)| (*pid, state.clone()))
         .collect::<Vec<_>>();
     for (pid, state) in states {
-        let mut state = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let had_restore = state.deferred_restore.is_some();
-        let (_, result) = state.flush(now, force);
-        if had_restore && state.deferred_restore.is_none() {
-            trace!(
-                target: "paneru::ax_diagnostics",
-                pid,
-                restore_pending = state.restore_pending,
-                "ran deferred enhanced UI restoration"
-            );
+        if force {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            flush_enhanced_ui_state(pid, &mut state, now, true);
+            continue;
         }
-        let _ = result.inspect_err(|err| warn!(pid, "error restoring enhanced UI: {err}"));
+        let Some(mut guard) = try_lock_recover(&state) else {
+            continue;
+        };
+        if guard.restore_in_flight
+            || guard
+                .deferred_restore
+                .as_ref()
+                .is_none_or(|(due, _)| now < *due)
+        {
+            continue;
+        }
+        guard.restore_in_flight = true;
+        drop(guard);
+
+        let pool = AsyncComputeTaskPool::get_or_init(TaskPool::new);
+        pool.spawn(async move {
+            objc2::rc::autoreleasepool(|_| {
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let clear = ClearRestoreInFlight(&mut guard);
+                flush_enhanced_ui_state(pid, clear.0, Instant::now(), false);
+            });
+        })
+        .detach();
     }
 }
 
@@ -635,7 +699,6 @@ pub trait WindowApi: Send + Sync {
     /// Called when the app reports the title changed.
     fn invalidate_title(&self);
     fn identifier(&self) -> Result<String>;
-    fn child_role(&self) -> Result<bool>;
     /// Cached after the first successful read. Not a liveness check: use
     /// [`Self::is_alive`] for that.
     fn role(&self) -> Result<String>;
@@ -650,14 +713,20 @@ pub trait WindowApi: Send + Sync {
     /// resizable without poisoning the cache.
     fn is_resizable(&self) -> bool;
     fn reposition(&mut self, origin: Origin);
+    /// Like [`Self::reposition`], but leaves the accessibility calls to the
+    /// returned write. [`Self::frame`] reports the new origin at once. `None`
+    /// when the window is already there.
+    fn queue_position(&mut self, origin: Origin) -> Option<PositionWrite>;
     fn resize(&mut self, size: Size);
+    /// Reads the frame from the app. While a queued write is pending this
+    /// returns the frame the window is leaving, so callers must wait it out.
     fn update_frame(&mut self) -> Result<IRect>;
-    fn focus_without_raise(
-        &self,
-        psn: ProcessSerialNumber,
-        currently_focused: &Window,
-        focused_psn: ProcessSerialNumber,
-    );
+    /// Tells the owning application that this window lost focus, as the first
+    /// half of a same-app non-raising focus switch.
+    fn deactivate_window(&self, psn: ProcessSerialNumber);
+    /// Focuses the window without raising it. When `send_activate` is `true`,
+    /// also posts the matching same-app window-gained-focus event first.
+    fn focus_without_raise(&self, psn: ProcessSerialNumber, send_activate: bool);
     fn focus_with_raise(&self, psn: ProcessSerialNumber);
     /// Raises the window in the OS z-order without changing focus. Used to
     /// shuffle the floating-vs-tiled tier order. Best-effort: AX raise can't
@@ -711,9 +780,176 @@ pub fn try_ax_window_id(element_ref: AXUIElementRef) -> Option<WinID> {
     Some(window_id)
 }
 
-// const CPS_ALL_WINDOWS: u32 = 0x100;
 const CPS_USER_GENERATED: u32 = 0x200;
-// const CPS_NO_WINDOWS: u32 = 0x400;
+const WINDOW_FOCUS_ACTIVATE: u8 = 0x01;
+const WINDOW_FOCUS_DEACTIVATE: u8 = 0x02;
+
+/// Sends a synthesized `SkyLight` window-focus event (`ACTIVATE` or
+/// `DEACTIVATE`) to `psn` for `window_id`.
+fn post_window_focus_event(psn: ProcessSerialNumber, window_id: WinID, action: u8) {
+    let mut event_bytes = [0u8; 0xf8];
+    event_bytes[0x04] = 0xf8;
+    event_bytes[0x08] = 0x0d;
+    event_bytes[0x8a] = action;
+    event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
+    unsafe {
+        SLPSPostEventRecordTo(&psn, event_bytes.as_ptr().cast());
+    }
+}
+
+/// What it takes to move one window over accessibility. Holds no frame, so it
+/// can be shared with another thread while the [`WindowOS`] stays in the world.
+#[derive(Debug)]
+struct WindowMover {
+    window_id: WinID,
+    element: CFRetained<AXUIWrapper>,
+    pid: OnceLock<Result<Pid>>,
+    app_reference: OnceLock<Option<CFRetained<AXUIWrapper>>>,
+    enhanced_ui_state: OnceLock<Arc<Mutex<EnhancedUiState>>>,
+    /// Set once this window's app is known not to implement
+    /// `AXEnhancedUserInterface`, so the steady-state check
+    /// in [`Self::disable_enhanced_ui`] is a relaxed atomic load instead of
+    /// acquiring the PID lock from every worker.
+    enhanced_ui_absent: AtomicBool,
+    /// The newest position write the app answered. A write that was dropped
+    /// or timed out leaves this behind, so the same position is asked again.
+    landed: AtomicU64,
+}
+
+impl WindowMover {
+    fn new(window_id: WinID, element: CFRetained<AXUIWrapper>) -> Self {
+        Self {
+            window_id,
+            element,
+            pid: OnceLock::new(),
+            app_reference: OnceLock::new(),
+            enhanced_ui_state: OnceLock::new(),
+            enhanced_ui_absent: AtomicBool::new(false),
+            landed: AtomicU64::new(0),
+        }
+    }
+
+    fn pid(&self) -> Result<Pid> {
+        self.pid
+            .get_or_init(|| {
+                let pid: Pid = unsafe {
+                    NonNull::new_unchecked(self.element.as_ptr::<Pid>())
+                        .byte_add(0x10)
+                        .read()
+                };
+                (pid != 0).then_some(pid).ok_or(Error::InvalidInput(format!(
+                    "can not get pid from {:?}.",
+                    self.element
+                )))
+            })
+            .clone()
+    }
+
+    fn app_reference(&self) -> Option<CFRetained<AXUIWrapper>> {
+        self.app_reference
+            .get_or_init(|| {
+                self.pid()
+                    .map(|pid| unsafe { AXUIElementCreateApplication(pid) })
+                    .and_then(AXUIWrapper::from_retained)
+                    .inspect_err(|err| warn!("error getting app reference: {err}"))
+                    .ok()
+            })
+            .clone()
+    }
+
+    /// Binds this window's per-PID `EnhancedUiState` slot on the main thread
+    /// before an async move is queued, so a worker thread running after
+    /// `ApplicationTerminated` cannot resurrect a dead PID in `ENHANCED_UI_STATES`.
+    fn prime_enhanced_ui_state(&self) {
+        if self.enhanced_ui_absent.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(pid) = self.pid() {
+            let _ = self
+                .enhanced_ui_state
+                .get_or_init(|| enhanced_ui_state(pid));
+        }
+    }
+
+    /// Suppresses app-driven move/resize animations. The flag is restored
+    /// [`ENHANCED_UI_RESTORE_DELAY`] after the app's last guard drops, by
+    /// [`restore_deferred_enhanced_ui`], so an animation toggles it only once.
+    /// The PID lock covers flag/counter transitions, not the window operations.
+    fn disable_enhanced_ui(&self) -> Option<EnhancedUiGuard> {
+        if self.enhanced_ui_absent.load(Ordering::Relaxed) {
+            return None;
+        }
+        let pid = self.pid().ok()?;
+        let state = self
+            .enhanced_ui_state
+            .get_or_init(|| enhanced_ui_state(pid))
+            .clone();
+        let app_element = self.app_reference()?;
+        let window_id = self.window_id;
+        match acquire_enhanced_ui(
+            state,
+            pid,
+            || {
+                read_enhanced_ui(&app_element).inspect(|flag| {
+                    debug!(
+                        target: "paneru::ax_diagnostics",
+                        pid,
+                        window_id,
+                        ?flag,
+                        "read AXEnhancedUserInterface"
+                    );
+                })
+            },
+            || set_enhanced_ui(&app_element, false, pid, window_id),
+            || {
+                let restore_element = app_element.clone();
+                Box::new(move || set_enhanced_ui(&restore_element, true, pid, window_id))
+            },
+        ) {
+            Ok((acquired, guard)) => {
+                if acquired == EnhancedUiAcquired::Unsupported {
+                    debug!(
+                        target: "paneru::ax_diagnostics",
+                        pid,
+                        window_id,
+                        "attribute unsupported; skipping enhanced UI workaround"
+                    );
+                    self.enhanced_ui_absent.store(true, Ordering::Relaxed);
+                }
+                guard
+            }
+            Err(err) => {
+                warn!(pid, window_id, "error reading enhanced UI: {err}");
+                None
+            }
+        }
+    }
+
+    fn set_position(&self, origin: Origin) -> WriteOutcome {
+        let mut point = origin_to(origin);
+        let position_ref = unsafe {
+            AXValueCreate(
+                kAXValueTypeCGPoint,
+                NonNull::from(&mut point).as_ptr().cast(),
+            )
+        };
+        let Ok(position) = AXUIWrapper::from_retained(position_ref) else {
+            return WriteOutcome::Answered;
+        };
+        let ax_error = unsafe {
+            AXUIElementSetAttributeValue(
+                self.element.as_ptr(),
+                CFString::from_static_str(kAXPositionAttribute).as_ref(),
+                position.as_ref(),
+            )
+        };
+        if ax_error == kAXErrorCannotComplete {
+            WriteOutcome::TimedOut
+        } else {
+            WriteOutcome::Answered
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct WindowOS {
@@ -723,14 +959,10 @@ pub struct WindowOS {
     vertical_padding: i32,
     horizontal_padding: i32,
     border_radius: OnceLock<Option<f64>>,
-    pid: OnceLock<Result<Pid>>,
-    app_reference: OnceLock<Option<CFRetained<AXUIWrapper>>>,
-    enhanced_ui_state: OnceLock<Arc<Mutex<EnhancedUiState>>>,
-    /// Set once this window's app is known not to implement
-    /// `AXEnhancedUserInterface`, so the steady-state check
-    /// in [`Self::disable_enhanced_ui`] is a relaxed atomic load instead of
-    /// acquiring the PID lock from every `par_iter_mut` worker.
-    enhanced_ui_absent: AtomicBool,
+    mover: Arc<WindowMover>,
+    /// Counts position writes. `frame` is known to match the window's real
+    /// origin only once [`WindowMover::landed`] has caught up.
+    position_request: u64,
 
     /// The last title read off the element, cached because reading one is a
     /// synchronous cross-process call and many callers want it for every
@@ -796,10 +1028,8 @@ impl WindowOS {
             vertical_padding: 0,
             horizontal_padding: 0,
             border_radius: OnceLock::new(),
-            pid: OnceLock::new(),
-            app_reference: OnceLock::new(),
-            enhanced_ui_state: OnceLock::new(),
-            enhanced_ui_absent: AtomicBool::new(false),
+            mover: Arc::new(WindowMover::new(id, element.clone())),
+            position_request: 0,
             title: RwLock::new(None),
             role: OnceLock::new(),
             subrole: OnceLock::new(),
@@ -881,95 +1111,30 @@ impl WindowOS {
                 && subrole.as_deref() == Some(kAXFloatingWindowSubrole))
     }
 
-    fn app_reference(&self) -> Option<CFRetained<AXUIWrapper>> {
-        self.app_reference
-            .get_or_init(|| {
-                self.pid()
-                    .map(|pid| unsafe { AXUIElementCreateApplication(pid) })
-                    .and_then(AXUIWrapper::from_retained)
-                    .inspect_err(|err| warn!("error getting app reference: {err}"))
-                    .ok()
-            })
-            .clone()
-    }
-
-    /// Suppresses app-driven move/resize animations. The flag is restored
-    /// [`ENHANCED_UI_RESTORE_DELAY`] after the app's last guard drops, by
-    /// [`restore_deferred_enhanced_ui`], so an animation toggles it only once.
-    /// The PID lock covers flag/counter transitions, not the window operations.
-    fn disable_enhanced_ui(&self) -> Option<EnhancedUiGuard> {
-        if self.enhanced_ui_absent.load(Ordering::Relaxed) {
-            return None;
-        }
-        let pid = self.pid().ok()?;
-        let state = self
-            .enhanced_ui_state
-            .get_or_init(|| enhanced_ui_state(pid))
-            .clone();
-        let app_element = self.app_reference()?;
-        let window_id = self.id;
-        match acquire_enhanced_ui(
-            state,
-            pid,
-            || {
-                read_enhanced_ui(&app_element).inspect(|flag| {
-                    debug!(
-                        target: "paneru::ax_diagnostics",
-                        pid,
-                        window_id,
-                        ?flag,
-                        "read AXEnhancedUserInterface"
-                    );
-                })
-            },
-            || set_enhanced_ui(&app_element, false, pid, window_id),
-            || {
-                let restore_element = app_element.clone();
-                Box::new(move || set_enhanced_ui(&restore_element, true, pid, window_id))
-            },
-        ) {
-            Ok((acquired, guard)) => {
-                if acquired == EnhancedUiAcquired::Unsupported {
-                    debug!(
-                        target: "paneru::ax_diagnostics",
-                        pid,
-                        window_id,
-                        "attribute unsupported; skipping enhanced UI workaround"
-                    );
-                    self.enhanced_ui_absent.store(true, Ordering::Relaxed);
-                }
-                guard
-            }
-            Err(err) => {
-                warn!(pid, window_id, "error reading enhanced UI: {err}");
-                None
-            }
-        }
-    }
-
     fn set_ax_position(&mut self, origin: Origin) {
-        let mut point = CGPoint::new(
-            f64::from(origin.x + self.horizontal_padding),
-            f64::from(origin.y + self.vertical_padding),
-        );
-        let position_ref = unsafe {
-            AXValueCreate(
-                kAXValueTypeCGPoint,
-                NonNull::from(&mut point).as_ptr().cast(),
-            )
-        };
-        if let Ok(position) = AXUIWrapper::from_retained(position_ref) {
-            unsafe {
-                AXUIElementSetAttributeValue(
-                    self.ax_element.as_ptr(),
-                    CFString::from_static_str(kAXPositionAttribute).as_ref(),
-                    position.as_ref(),
-                )
-            };
-            let size = self.frame.size();
-            self.frame.min = origin;
-            self.frame.max = origin + size;
+        self.frame = IRect::from_corners(origin, origin + self.frame.size());
+        if self.mover.set_position(self.padded(origin)) == WriteOutcome::Answered {
+            self.position_is_current();
+        } else {
+            self.position_request += 1;
         }
+    }
+
+    /// `frame` holds the window's real origin, or the one just written.
+    fn position_is_current(&self) {
+        self.mover
+            .landed
+            .store(self.position_request, Ordering::Release);
+    }
+
+    fn is_at(&self, origin: Origin) -> bool {
+        self.frame.min == origin
+            && self.mover.landed.load(Ordering::Acquire) == self.position_request
+    }
+
+    /// Where the OS window goes for a padded frame at `origin`.
+    fn padded(&self, origin: Origin) -> Origin {
+        origin + Origin::new(self.horizontal_padding, self.vertical_padding)
     }
 
     fn set_ax_size(&mut self, size: Size) {
@@ -1023,6 +1188,13 @@ impl WindowOS {
         event_bytes[0x08] = 0x02;
         unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
     }
+
+    fn front_and_key(&self, psn: ProcessSerialNumber) {
+        unsafe {
+            _SLPSSetFrontProcessWithOptions(&psn, self.id(), CPS_USER_GENERATED);
+        }
+        self.make_key_window(&psn);
+    }
 }
 
 impl WindowApi for WindowOS {
@@ -1073,14 +1245,6 @@ impl WindowApi for WindowOS {
 
     fn identifier(&self) -> Result<String> {
         self.ax_element.identifier()
-    }
-
-    /// Returns true if the window has a child role.
-    fn child_role(&self) -> Result<bool> {
-        let role = self.role()?;
-        Ok(["AXSheet", "AXDrawer"]
-            .iter()
-            .any(|axrole| axrole.eq(&role)))
     }
 
     /// Retrieves the role of the window (e.g., "`AXWindow`").
@@ -1163,12 +1327,35 @@ impl WindowApi for WindowOS {
 
     #[instrument(level = Level::TRACE)]
     fn reposition(&mut self, origin: Origin) {
-        if self.frame.min == origin {
+        if self.is_at(origin) {
             trace!("already in position.");
             return;
         }
-        let _enhanced_ui = self.disable_enhanced_ui();
+        let _enhanced_ui = self.mover.disable_enhanced_ui();
         self.set_ax_position(origin);
+    }
+
+    #[instrument(level = Level::TRACE, skip(self))]
+    fn queue_position(&mut self, origin: Origin) -> Option<PositionWrite> {
+        if self.is_at(origin) {
+            trace!("already in position.");
+            return None;
+        }
+        self.frame = IRect::from_corners(origin, origin + self.frame.size());
+        self.position_request += 1;
+        self.mover.prime_enhanced_ui_state();
+
+        let request = self.position_request;
+        let mover = Arc::clone(&self.mover);
+        let origin = self.padded(origin);
+        Some(PositionWrite::new(move || {
+            let _enhanced_ui = mover.disable_enhanced_ui();
+            let outcome = mover.set_position(origin);
+            if outcome == WriteOutcome::Answered {
+                mover.landed.fetch_max(request, Ordering::AcqRel);
+            }
+            outcome
+        }))
     }
 
     #[instrument(level = Level::TRACE)]
@@ -1179,7 +1366,7 @@ impl WindowApi for WindowOS {
         }
         let previous_frame = self.frame;
         let target_origin = previous_frame.min;
-        let _enhanced_ui = self.disable_enhanced_ui();
+        let _enhanced_ui = self.mover.disable_enhanced_ui();
         self.set_ax_size(size);
 
         let mut previous_observed_frame = previous_frame;
@@ -1285,50 +1472,32 @@ impl WindowApi for WindowOS {
         self.frame.min.y -= self.vertical_padding;
         self.frame.max.x += self.horizontal_padding;
         self.frame.max.y += self.vertical_padding;
+        self.position_is_current();
 
         Ok(self.frame)
     }
 
-    /// Focuses the window without raising it. This involves sending specific events to the process.
-    ///
-    /// # Arguments
-    ///
-    /// * `currently_focused` - A reference to the currently focused window.
-    #[instrument(level = Level::DEBUG, skip(currently_focused))]
-    fn focus_without_raise(
-        &self,
-        psn: ProcessSerialNumber,
-        currently_focused: &Window,
-        focused_psn: ProcessSerialNumber,
-    ) {
+    /// Tells the owning application that this window lost focus, as the first
+    /// half of a same-app non-raising focus switch. The ECS schedules the
+    /// matching [`Self::focus_without_raise`] after a short gap so the main
+    /// thread and `CGEventTap` never sleep waiting on it.
+    #[instrument(level = Level::DEBUG)]
+    fn deactivate_window(&self, psn: ProcessSerialNumber) {
         let window_id = self.id();
         debug!("{window_id}");
-        if focused_psn == psn && currently_focused.id() != window_id {
-            let mut event_bytes = [0u8; 0xf8];
-            event_bytes[0x04] = 0xf8;
-            event_bytes[0x08] = 0x0d;
+        post_window_focus_event(psn, window_id, WINDOW_FOCUS_DEACTIVATE);
+    }
 
-            event_bytes[0x8a] = 0x02;
-            event_bytes[0x3c..0x40].copy_from_slice(&currently_focused.id().to_ne_bytes());
-            unsafe {
-                SLPSPostEventRecordTo(&focused_psn, event_bytes.as_ptr().cast());
-            }
-
-            // Artificially delay the activation. This is necessary because some
-            // applications appear to be confused if both of the events appear instantaneously.
-            thread::sleep(Duration::from_millis(20));
-
-            event_bytes[0x8a] = 0x01;
-            event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
-            unsafe {
-                SLPSPostEventRecordTo(&psn, event_bytes.as_ptr().cast());
-            }
+    /// Focuses the window without raising it, optionally sending the matching
+    /// same-app window-gained-focus event first.
+    #[instrument(level = Level::DEBUG)]
+    fn focus_without_raise(&self, psn: ProcessSerialNumber, send_activate: bool) {
+        let window_id = self.id();
+        debug!("{window_id}");
+        if send_activate {
+            post_window_focus_event(psn, window_id, WINDOW_FOCUS_ACTIVATE);
         }
-
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
-        }
-        self.make_key_window(&psn);
+        self.front_and_key(psn);
     }
 
     /// Focuses the window and raises it to the front.
@@ -1339,11 +1508,7 @@ impl WindowApi for WindowOS {
     /// apps cannot stall the main loop or `CGEventTap`.
     #[instrument(level = Level::DEBUG)]
     fn focus_with_raise(&self, psn: ProcessSerialNumber) {
-        let window_id = self.id();
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
-        }
-        self.make_key_window(&psn);
+        self.front_and_key(psn);
         AX_RAISE_WORKER.enqueue_focus(self.ax_element.clone());
     }
 
@@ -1353,26 +1518,16 @@ impl WindowApi for WindowOS {
     }
 
     fn pid(&self) -> Result<Pid> {
-        self.pid
-            .get_or_init(|| {
-                let pid: Pid = unsafe {
-                    NonNull::new_unchecked(self.ax_element.as_ptr::<Pid>())
-                        .byte_add(0x10)
-                        .read()
-                };
-                (pid != 0).then_some(pid).ok_or(Error::InvalidInput(format!(
-                    "can not get pid from {:?}.",
-                    self.ax_element
-                )))
-            })
-            .clone()
+        self.mover.pid()
     }
 
     fn set_padding(&mut self, padding: WindowPadding) {
-        match padding {
-            WindowPadding::Vertical(padding) => self.vertical_padding = padding,
-            WindowPadding::Horizontal(padding) => self.horizontal_padding = padding,
-        }
+        apply_window_padding(
+            &mut self.frame,
+            &mut self.horizontal_padding,
+            &mut self.vertical_padding,
+            padding,
+        );
     }
 
     fn horizontal_padding(&self) -> i32 {
@@ -1413,6 +1568,32 @@ impl WindowApi for WindowOS {
             // Get first corner radius (usually all corners are the same)
             radii.get(0)?.as_i64().map(|v| v as f64)
         })
+    }
+}
+
+/// Updates a window's stored padding and shifts its cached logical frame by the
+/// delta so `frame` stays aligned with the unmoved OS window (expanded by
+/// padding, matching [`WindowOS::update_frame`]) and no-op guards in
+/// `reposition`/`resize` see the mismatch immediately.
+fn apply_window_padding(
+    frame: &mut IRect,
+    horizontal: &mut i32,
+    vertical: &mut i32,
+    padding: WindowPadding,
+) {
+    match padding {
+        WindowPadding::Horizontal(next) => {
+            let delta = next - *horizontal;
+            *horizontal = next;
+            frame.min.x -= delta;
+            frame.max.x += delta;
+        }
+        WindowPadding::Vertical(next) => {
+            let delta = next - *vertical;
+            *vertical = next;
+            frame.min.y -= delta;
+            frame.max.y += delta;
+        }
     }
 }
 
@@ -1468,7 +1649,7 @@ mod tests {
 
     /// Runs the owed restoration as if its delay had passed.
     fn flush(state: &Arc<Mutex<EnhancedUiState>>) -> Result<()> {
-        state.lock().unwrap().flush(Instant::now(), true).1
+        state.lock().unwrap().flush(Instant::now(), true)
     }
 
     #[test]
@@ -1490,15 +1671,18 @@ mod tests {
         assert!(!enabled.load(Ordering::Relaxed));
 
         let mut locked = state.lock().unwrap();
-        let (pending, result) = locked.flush(Instant::now(), false);
+        let result = locked.flush(Instant::now(), false);
         assert!(result.is_ok());
-        assert!(pending, "the restoration is not due yet");
+        assert!(
+            locked.deferred_restore.is_some(),
+            "the restoration is not due yet"
+        );
         assert_eq!(restorations.load(Ordering::Relaxed), 0);
 
         let later = Instant::now() + ENHANCED_UI_RESTORE_DELAY;
-        let (pending, result) = locked.flush(later, false);
+        let result = locked.flush(later, false);
         assert!(result.is_ok());
-        assert!(!pending);
+        assert!(locked.deferred_restore.is_none());
         assert!(enabled.load(Ordering::Relaxed));
         assert_eq!(restorations.load(Ordering::Relaxed), 1);
         assert!(!locked.restore_pending);
@@ -1753,6 +1937,24 @@ mod tests {
         drop(guard);
         flush(&state).unwrap();
         assert!(enabled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn enhanced_ui_periodic_restore_does_not_wait_for_a_busy_app() {
+        let state = enhanced_ui_state(175_011);
+        let busy = state.lock().unwrap();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let restore = std::thread::spawn(move || {
+            restore_deferred_enhanced_ui(false);
+            done.send(()).unwrap();
+        });
+        let returned = finished.recv_timeout(Duration::from_secs(5));
+        drop(busy);
+        restore.join().unwrap();
+        forget_enhanced_ui_state(175_011);
+
+        assert!(returned.is_ok(), "waited for the app's lock");
     }
 
     #[test]
@@ -2124,5 +2326,87 @@ mod tests {
         assert_eq!(drained[0], 999);
         assert_eq!(drained[1], 5);
         assert_eq!(*drained.last().unwrap(), MAX_ORDERED_RAISES + 4);
+    }
+
+    #[test]
+    fn set_padding_shifts_cached_frame_by_padding_delta() {
+        let os_rect = IRect::new(100, 50, 900, 650);
+        let mut frame = os_rect;
+        let (mut h, mut v) = (0, 0);
+
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Horizontal(10));
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Vertical(6));
+        assert_eq!(frame, IRect::new(90, 44, 910, 656));
+        assert_eq!((h, v), (10, 6));
+
+        // Changing padding again preserves the underlying OS rect invariant.
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Horizontal(4));
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Vertical(0));
+        assert_eq!(frame, IRect::new(96, 50, 904, 650));
+
+        // Removing padding restores the exact OS rect.
+        apply_window_padding(&mut frame, &mut h, &mut v, WindowPadding::Horizontal(0));
+        assert_eq!(frame, os_rect);
+    }
+
+    #[test]
+    fn enhanced_ui_periodic_restore_dispatches_off_caller_thread() {
+        let pid: Pid = 175_012;
+        let state = enhanced_ui_state(pid);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let caller_thread = thread::current().id();
+        let ran_on_different_thread = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran_on_different_thread);
+        {
+            let mut locked = state.lock().unwrap();
+            locked.restore_pending = true;
+            locked.deferred_restore = Some((
+                Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                Box::new(move || {
+                    flag.store(thread::current().id() != caller_thread, Ordering::Relaxed);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                }),
+            ));
+        }
+
+        // Must return immediately without blocking on the slow restore callback.
+        restore_deferred_enhanced_ui(false);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background task started restore");
+        assert!(
+            try_lock_recover(&state).is_none(),
+            "background task must hold the PID lock across restoration"
+        );
+        // Calling again while in-flight must not spawn a duplicate or block.
+        restore_deferred_enhanced_ui(false);
+
+        let _ = release_tx.send(());
+        // Wait for the background task to finish and clear `restore_in_flight`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(locked) = state.try_lock()
+                && !locked.restore_in_flight
+                && locked.deferred_restore.is_none()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let locked = state.lock().unwrap();
+            assert!(!locked.restore_in_flight);
+            assert!(!locked.restore_pending);
+            assert!(locked.deferred_restore.is_none());
+        }
+        assert!(ran_on_different_thread.load(Ordering::Relaxed));
+        forget_enhanced_ui_state(pid);
     }
 }

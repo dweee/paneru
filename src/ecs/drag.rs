@@ -9,7 +9,7 @@ use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::system::{Commands, ParamSet, Query, Res, ResMut, SystemParam};
-use bevy::math::IRect;
+use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,13 +23,13 @@ use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker,
-    LayoutPosition, ManualStripOffset, MissionControlActive, MouseHeldMarker, Position,
-    RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt as _,
-    Timeout, UpdateSet, VerifyWindowPosition,
+    LayoutPosition, ManualStripOffset, MissionControlActive, MouseHeldMarker, PendingPositionWrite,
+    Position, RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker,
+    SpawnCommandsExt as _, Timeout, UpdateSet, VerifyWindowPosition,
 };
 use crate::events::{Event, MouseButton};
 use crate::manager::{Display, Origin, Window, WindowManager, origin_from};
-use crate::platform::WorkspaceId;
+use crate::platform::{WinID, WorkspaceId};
 use crate::util::round_px;
 
 /// How near a display's edge the pointer scrolls the strip, in points, at an
@@ -51,6 +51,7 @@ const EDGE_RAMP: f64 = 0.25;
 pub(crate) struct WindowDrag {
     press: Option<Press>,
     tap_flag: Arc<AtomicBool>,
+    landing: Option<(WinID, IRect)>,
 }
 
 impl Default for WindowDrag {
@@ -58,6 +59,7 @@ impl Default for WindowDrag {
         Self {
             press: None,
             tap_flag: Arc::new(AtomicBool::new(false)),
+            landing: None,
         }
     }
 }
@@ -146,6 +148,10 @@ impl WindowDrag {
         Arc::clone(&self.tap_flag)
     }
 
+    pub(crate) fn landing(&self) -> Option<(WinID, IRect)> {
+        self.landing
+    }
+
     #[cfg(test)]
     pub(crate) fn pressed(&self) -> bool {
         self.press.is_some()
@@ -226,10 +232,15 @@ impl WindowDrag {
 pub(super) fn register(app: &mut App) {
     app.init_resource::<WindowDrag>().add_systems(
         Update,
-        (edge_scroll, reorder_column)
-            .chain()
-            .in_set(UpdateSet::Workspace)
-            .run_if(|drag: Res<WindowDrag>| drag.press.is_some()),
+        (
+            (edge_scroll, reorder_column)
+                .chain()
+                .in_set(UpdateSet::Workspace)
+                .run_if(|drag: Res<WindowDrag>| drag.press.is_some()),
+            report_landing
+                .in_set(UpdateSet::Housekeeping)
+                .run_if(|drag: Res<WindowDrag>| drag.dragging() || drag.landing.is_some()),
+        ),
     );
 }
 
@@ -283,7 +294,7 @@ fn shift_strip_windows(
     step: i32,
     windows: &mut ScrolledWindows,
 ) {
-    for entity in strip.all_windows() {
+    for entity in strip.window_iter() {
         if held.contains(&entity) || strip.is_parked_tab(entity) {
             continue;
         }
@@ -463,6 +474,7 @@ type DragWindows<'w, 's> = Query<
         &'static Window,
         Has<RepositionMarker>,
         Has<ResizeMarker>,
+        Has<PendingPositionWrite>,
         Has<FocusedMarker>,
     ),
     Without<LayoutStrip>,
@@ -616,14 +628,14 @@ fn read_drag_snapshot(
 ) -> Option<DragSnapshot> {
     let (strip, parent, _, moving, scrolling, parked, _, _) = strips.get(press.strip).ok()?;
     let index = strip.index_of(press.window).ok()?;
-    let (window, repositioning, resizing, focused) = windows.get(press.window).ok()?;
+    let (window, repositioning, resizing, writing, focused) = windows.get(press.window).ok()?;
     Some(DragSnapshot {
         index,
         window_id: window.id(),
         frame: window.frame(),
         parent_display: parent.parent(),
         parked,
-        layout_moving: moving || scrolling || repositioning || resizing,
+        layout_moving: moving || scrolling || repositioning || resizing || writing,
         focused,
     })
 }
@@ -908,6 +920,36 @@ fn slot(
         index += 1;
     }
     index
+}
+
+/// Keeps [`WindowDrag::landing`] at the dragged window's slot in its strip,
+/// where the strip is heading, inset by the window's padding. It is `None`
+/// with no drag, or while the window is in no strip. A drop can still scroll
+/// the strip to bring a slot past the display's edge into view.
+fn report_landing(
+    mut drag: ResMut<WindowDrag>,
+    windows: Query<(&Window, &LayoutPosition, &Bounds, Option<&ResizeMarker>)>,
+    strips: Query<(&LayoutStrip, &Position, Option<&RepositionMarker>)>,
+) {
+    let landing = drag
+        .press
+        .as_ref()
+        .filter(|press| press.drag.is_some())
+        .and_then(|press| {
+            let (window, layout_position, bounds, resize) = windows.get(press.window).ok()?;
+            let (_, position, reposition) = strips
+                .iter()
+                .find(|(strip, ..)| strip.contains(press.window))?;
+            let origin = layout_position.0 + reposition.map_or(position.0, |target| target.0);
+            let size = resize.map_or(bounds.0, |resize| resize.0);
+            let padding = IVec2::new(window.horizontal_padding(), window.vertical_padding());
+            let min = origin + padding;
+            let max = (origin + size - padding).max(min);
+            Some((window.id(), IRect::from_corners(min, max)))
+        });
+    if drag.landing != landing {
+        drag.landing = landing;
+    }
 }
 
 #[cfg(test)]

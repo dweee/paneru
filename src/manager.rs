@@ -33,13 +33,13 @@ use crate::util::{AXUIWrapper, MacResult, create_array, round_px, symlink_target
 use app::ApplicationOS;
 pub use app::{Application, ApplicationApi};
 pub use display::Display;
+pub use position_writer::PositionWriter;
 pub use process::{Process, ProcessApi};
 pub use skylight::AXUIElementCopyAttributeValue;
 use skylight::{
     _AXUIElementCreateWithRemoteToken, SLSConnectionGetPID, SLSCopyActiveMenuBarDisplayIdentifier,
-    SLSCopyAssociatedWindows, SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner,
-    SLSGetConnectionIDForPSN, SLSGetCurrentCursorLocation, SLSGetDisplayMenubarHeight,
-    SLSGetSpaceManagementMode, SLSGetWindowOwner, SLSMainConnectionID,
+    SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner, SLSGetConnectionIDForPSN,
+    SLSGetCurrentCursorLocation, SLSGetSpaceManagementMode, SLSGetWindowOwner, SLSMainConnectionID,
     SLSManagedDisplayGetCurrentSpace, SLSSpaceGetType, SLSWindowIsOrderedIn,
     SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes, SLSWindowIteratorGetParentID,
     SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID, SLSWindowQueryResultCopyWindows,
@@ -58,6 +58,7 @@ pub use windows::MockWindowApi;
 
 pub(crate) mod app;
 mod display;
+pub mod position_writer;
 mod process;
 mod skylight;
 pub mod spaces;
@@ -111,16 +112,6 @@ pub trait WindowManagerApi: Send + Sync {
     /// Asks the app one accessibility question on a worker thread. Resolves to
     /// `false` when the app did not answer within the messaging timeout.
     fn probe_accessibility(&self, pid: Pid) -> Task<bool>;
-    /// Retrieves a list of window IDs associated with a parent window.
-    ///
-    /// # Arguments
-    ///
-    /// * `window_id` - The `WinID` of the parent window.
-    ///
-    /// # Returns
-    ///
-    /// A `Vec<WinID>` containing the IDs of associated child windows.
-    fn get_associated_windows(&self, window_id: WinID) -> Vec<WinID>;
     /// Retrieves a list of all currently present displays.
     ///
     /// # Returns
@@ -211,6 +202,9 @@ pub trait WindowManagerApi: Send + Sync {
     /// Returns the current cursor position in absolute CG coordinates,
     /// or `None` if the position cannot be determined.
     fn cursor_position(&self) -> Option<CGPoint>;
+
+    /// Returns the currently held pointer modifier keys from the HID session state.
+    fn current_modifiers(&self) -> crate::platform::Modifiers;
 
     fn dim_windows(&self, windows: &[WinID], level: f32);
 
@@ -309,21 +303,6 @@ impl WindowManagerApi for WindowManagerOS {
         AsyncComputeTaskPool::get().spawn(async move { app::answers_accessibility(pid) })
     }
 
-    /// Returns child windows of the main window.
-    #[instrument(level = Level::TRACE, skip(self), ret)]
-    fn get_associated_windows(&self, window_id: WinID) -> Vec<WinID> {
-        trace!("for window {window_id}");
-        let Some(ptr) = NonNull::new(unsafe { SLSCopyAssociatedWindows(self.main_cid, window_id) })
-        else {
-            return Vec::new();
-        };
-        let windows = unsafe { CFRetained::from_raw(ptr) };
-        windows
-            .iter()
-            .filter_map(|v| v.downcast_ref::<CFNumber>()?.as_i32())
-            .collect()
-    }
-
     /// Retrieves a list of all currently present displays, along with their associated spaces.
     ///
     /// # Returns
@@ -355,12 +334,11 @@ impl WindowManagerApi for WindowManagerOS {
                     .display(id)
                     .map(|d| d.spaces.iter().map(|s| s.id.get()).collect())?;
                 let bounds = CGDisplayBounds(id);
-                let mut menubar_height: u32 = 0;
-                unsafe { SLSGetDisplayMenubarHeight(id, &raw mut menubar_height) };
+                let menubar_height = Display::system_menubar_height(id);
                 debug!("menubar height: {menubar_height}");
 
                 Some((
-                    Display::new(id, irect_from(bounds), menubar_height.cast_signed()),
+                    Display::new(id, irect_from(bounds), menubar_height),
                     workspaces,
                 ))
             })
@@ -544,6 +522,10 @@ impl WindowManagerApi for WindowManagerOS {
             .to_result(function_name!())
             .ok()?;
         Some(cursor)
+    }
+
+    fn current_modifiers(&self) -> crate::platform::Modifiers {
+        crate::platform::input::current_pointer_modifiers()
     }
 
     fn setup_config_watcher(&self, path: &Path) -> Result<Box<dyn Watcher>> {

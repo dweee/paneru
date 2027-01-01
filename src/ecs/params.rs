@@ -15,8 +15,8 @@ use crate::{
     config::Config,
     ecs::{
         ActiveWorkspaceMarker, Bounds, DockPosition, FlashMessage, FocusedMarker, FullWidthMarker,
-        Initializing, LayoutPosition, NativeFullscreenMarker, Position, RepositionMarker,
-        ResizeMarker, Scrolling, Unmanaged, WidthRatio, layout::LayoutStrip,
+        Initializing, LayoutPosition, NativeFullscreenMarker, PendingPositionWrite, Position,
+        RepositionMarker, ResizeMarker, Scrolling, Unmanaged, WidthRatio, layout::LayoutStrip,
     },
     manager::{Application, Display, Origin, Size, Window},
     platform::{ProcessSerialNumber, WinID},
@@ -159,7 +159,7 @@ pub struct ActiveDisplayMut<'w, 's> {
     display: Single<
         'w,
         's,
-        (&'static mut Display, Entity, Option<&'static DockPosition>),
+        (&'static Display, Entity, Option<&'static DockPosition>),
         With<ActiveDisplayMarker>,
     >,
     /// A query for all other `Display` components that are not marked as active.
@@ -168,7 +168,7 @@ pub struct ActiveDisplayMut<'w, 's> {
 
 impl ActiveDisplayMut<'_, '_> {
     pub fn display(&self) -> &Display {
-        &self.display.0
+        self.display.0
     }
 
     pub fn dock(&self) -> Option<&DockPosition> {
@@ -214,13 +214,21 @@ pub struct LayoutMotion<'w, 's> {
     repositioning: Query<'w, 's, (), With<RepositionMarker>>,
     resizing: Query<'w, 's, (), With<ResizeMarker>>,
     scrolling: Query<'w, 's, (), With<Scrolling>>,
+    writing: Query<'w, 's, (), With<PendingPositionWrite>>,
     drag: Option<Res<'w, crate::ecs::drag::WindowDrag>>,
 }
 
 impl LayoutMotion<'_, '_> {
     /// Returns `true` while any layout strip or window is animating,
-    /// scrolling, or edge-scrolling (used to pace display frames).
+    /// scrolling, or edge-scrolling, or an app has yet to apply a move (used
+    /// to pace display frames).
     pub fn is_animating(&self) -> bool {
+        self.layout_is_changing() || !self.writing.is_empty()
+    }
+
+    /// Returns `true` while the layout itself still moves, whether or not the
+    /// apps have caught up with it.
+    pub fn layout_is_changing(&self) -> bool {
         !self.repositioning.is_empty()
             || !self.resizing.is_empty()
             || !self.scrolling.is_empty()
@@ -241,6 +249,7 @@ type VerifyingPositions<'w, 's> = Query<
     (
         With<crate::ecs::VerifyWindowPosition>,
         Without<RepositionMarker>,
+        Without<PendingPositionWrite>,
         Without<Unmanaged>,
     ),
 >;
@@ -254,11 +263,17 @@ pub struct FrameActivity<'w, 's> {
     flash_messages: Query<'w, 's, (), With<FlashMessage>>,
     overview: Option<bevy::ecs::system::NonSend<'w, crate::overview::view::OverviewManager>>,
     pending_desktop_ops: Option<Res<'w, crate::ecs::desktop::PendingDesktopOps>>,
+    pending_same_app_focus: Option<Res<'w, crate::ecs::focus::PendingSameAppFocus>>,
+    pending_viewport_refresh: Option<Res<'w, crate::ecs::display::PendingViewportRefresh>>,
+    time: Option<Res<'w, bevy::time::Time>>,
 }
 
 impl FrameActivity<'_, '_> {
+    /// Returns `true` only while the layout itself is stepping frames.
+    /// Pending async position writes wake the loop via `EventLoopWaker` when
+    /// they land instead of spinning `CVDisplayLink`.
     pub fn has_layout_motion(&self) -> bool {
-        self.layout_motion.is_animating()
+        self.layout_motion.layout_is_changing()
     }
 
     /// Returns `true` while any window is still awaiting a post-refresh position check.
@@ -286,6 +301,25 @@ impl FrameActivity<'_, '_> {
             .then_some(
                 u32::try_from(crate::ecs::desktop::DESKTOP_POLL_INTERVAL.as_millis()).unwrap_or(50),
             )
+    }
+
+    /// Maximum event-pump sleep (in ms) while waiting for the delayed second
+    /// half of a same-app `focus_without_raise` switch.
+    pub fn pending_focus_timeout_ms(&self) -> Option<u32> {
+        let pending = self.pending_same_app_focus.as_ref()?;
+        let now = self
+            .time
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |time| time.elapsed());
+        Some(pending.remaining_ms(now))
+    }
+
+    /// Maximum event-pump sleep (in ms) while waiting to re-read display
+    /// viewport properties after a Dock or menu bar change notification.
+    pub fn pending_viewport_refresh_timeout_ms(&self) -> Option<u32> {
+        self.pending_viewport_refresh
+            .as_ref()
+            .map(|pending| pending.remaining_ms())
     }
 }
 
@@ -328,17 +362,7 @@ pub struct Windows<'w, 's> {
         ),
     >,
     focus: Query<'w, 's, (&'static Window, Entity), With<FocusedMarker>>,
-    previous_size: Query<
-        'w,
-        's,
-        (
-            &'static Window,
-            Entity,
-            &'static WidthRatio,
-            &'static FullWidthMarker,
-        ),
-        With<FullWidthMarker>,
-    >,
+    previous_size: Query<'w, 's, &'static FullWidthMarker>,
     positions: WindowPlacements<'w, 's>,
 }
 
@@ -357,6 +381,13 @@ impl Windows<'_, '_> {
 
     pub fn get(&self, entity: Entity) -> Option<&Window> {
         self.get_all(entity).map(|(window, _, _, _)| window)
+    }
+
+    pub fn parent(&self, entity: Entity) -> Option<Entity> {
+        self.all
+            .get(entity)
+            .ok()
+            .map(|(_, _, child, _)| child.parent())
     }
 
     pub fn find(&self, window_id: WinID) -> Option<(&Window, Entity)> {
@@ -396,16 +427,25 @@ impl Windows<'_, '_> {
             })
     }
 
-    pub fn full_width(&self, entity: Entity) -> Option<&FullWidthMarker> {
-        self.previous_size
-            .get(entity)
-            .map(|(_, _, _, marker)| marker)
-            .ok()
+    pub fn floating_iter(&self) -> impl Iterator<Item = (&Window, Entity)> {
+        self.all
+            .iter()
+            .filter_map(|(window, entity, _, unmanaged)| {
+                matches!(unmanaged, Some(Unmanaged::Floating)).then_some((window, entity))
+            })
     }
 
-    pub fn psn(&self, window_id: WinID, apps: &Query<&Application>) -> Option<ProcessSerialNumber> {
-        self.find_parent(window_id)
-            .and_then(|(_, _, parent)| apps.get(parent).ok())
+    pub fn full_width(&self, entity: Entity) -> Option<&FullWidthMarker> {
+        self.previous_size.get(entity).ok()
+    }
+
+    pub fn psn_of(
+        &self,
+        entity: Entity,
+        apps: &Query<&Application>,
+    ) -> Option<ProcessSerialNumber> {
+        self.parent(entity)
+            .and_then(|parent| apps.get(parent).ok())
             .map(|app| app.psn())
     }
 

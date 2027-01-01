@@ -390,10 +390,7 @@ impl Config {
     }
 
     /// Returns a clone of the `MainOptions` from the current configuration.
-    ///
-    /// # Returns
-    ///
-    /// A `MainOptions` struct containing the main configuration options.
+    #[cfg(feature = "lua")]
     pub fn options(&self) -> MainOptions {
         self.inner().options.clone()
     }
@@ -404,7 +401,8 @@ impl Config {
     /// Suggested range: 8..20 for a fluid feel.
     pub fn animation_speed(&self) -> f64 {
         const INSTANT_ANIMATION_SPEED: f64 = 1_000_000.0;
-        self.options()
+        self.inner()
+            .options
             .animation_speed
             .filter(|speed| speed.is_finite() && *speed > 0.0)
             .unwrap_or(INSTANT_ANIMATION_SPEED)
@@ -425,7 +423,7 @@ impl Config {
         config
             .bindings
             .values()
-            .flat_map(|binds| binds.all())
+            .flat_map(OneOrMore::all)
             .find_map(|bind| {
                 (bind.code == keycode && bind.modifiers.matches(mask))
                     .then_some(bind.command.clone())
@@ -504,11 +502,15 @@ impl Config {
     }
 
     pub fn sliver_height(&self) -> f64 {
-        self.options().sliver_height.unwrap_or(1.0).clamp(0.1, 1.0)
+        self.inner()
+            .options
+            .sliver_height
+            .unwrap_or(1.0)
+            .clamp(0.1, 1.0)
     }
 
     pub fn sliver_width(&self) -> i32 {
-        i32::from(self.options().sliver_width.unwrap_or(5)).max(1)
+        i32::from(self.inner().options.sliver_width.unwrap_or(5)).max(1)
     }
 
     pub fn edge_padding(&self) -> (i32, i32, i32, i32) {
@@ -524,11 +526,11 @@ impl Config {
     }
 
     pub fn preset_column_widths(&self) -> Vec<f64> {
-        self.options().preset_column_widths
+        self.inner().options.preset_column_widths.clone()
     }
 
     pub fn preset_stack_heights(&self) -> Vec<f64> {
-        self.options().preset_stack_heights
+        self.inner().options.preset_stack_heights.clone()
     }
 
     pub fn swipe_gesture_direction(&self) -> SwipeGestureDirection {
@@ -537,9 +539,8 @@ impl Config {
             .swipe
             .as_ref()
             .and_then(|swipe| swipe.gesture.as_ref())
-            .and_then(|gesture| gesture.direction.clone())
-            .clone()
-            .or(config.options.swipe_gesture_direction.clone())
+            .and_then(|gesture| gesture.direction)
+            .or(config.options.swipe_gesture_direction)
             .unwrap_or(SwipeGestureDirection::Natural)
     }
 
@@ -603,8 +604,8 @@ impl Config {
             .and_then(|g| g.fingers_count)
             .or(config.options.swipe_gesture_fingers);
         let direction = gesture
-            .and_then(|g| g.direction.clone())
-            .or_else(|| config.options.swipe_gesture_direction.clone())
+            .and_then(|g| g.direction)
+            .or(config.options.swipe_gesture_direction)
             .unwrap_or(SwipeGestureDirection::Natural);
         let distance_cm = gesture.and_then(|g| g.page_distance_cm).unwrap_or(2.0);
         let haptics = gesture.and_then(|g| g.haptics).unwrap_or(true);
@@ -615,12 +616,16 @@ impl Config {
     /// the window-swipe count.
     pub fn overview_gesture_fingers(&self) -> Option<usize> {
         let config = self.inner();
-        config
+        let gesture = config
             .swipe
             .as_ref()
-            .and_then(|swipe| swipe.gesture.as_ref())
-            .and_then(|gesture| gesture.overview_fingers)
-            .filter(|fingers| *fingers >= 3 && Some(*fingers) != self.swipe_gesture_fingers())
+            .and_then(|swipe| swipe.gesture.as_ref());
+        let swipe_fingers = gesture
+            .and_then(|g| g.fingers_count)
+            .or(config.options.swipe_gesture_fingers);
+        gesture
+            .and_then(|g| g.overview_fingers)
+            .filter(|fingers| *fingers >= 3 && Some(*fingers) != swipe_fingers)
     }
 
     /// Most windows streaming live in the overview at once.
@@ -803,7 +808,7 @@ impl Config {
     }
 
     pub fn menubar_height(&self) -> Option<i32> {
-        self.options().menubar_height.map(i32::from)
+        self.inner().options.menubar_height.map(i32::from)
     }
 
     pub fn tab_indicator_enabled(&self) -> bool {
@@ -872,7 +877,7 @@ impl Config {
             .map_or((0.4, 0.4, 0.4), parse_hex_color)
     }
 
-    pub fn swipe_sensitivity(&self) -> f64 {
+    pub fn raw_swipe_sensitivity(&self) -> f64 {
         let config = self.inner();
         config
             .swipe
@@ -881,7 +886,10 @@ impl Config {
             .or(config.options.swipe_sensitivity)
             .unwrap_or(0.35)
             .clamp(0.1, 2.0)
-            * SWIPE_SENSITIVITY_CALIBRATION
+    }
+
+    pub fn swipe_sensitivity(&self) -> f64 {
+        self.raw_swipe_sensitivity() * SWIPE_SENSITIVITY_CALIBRATION
     }
 
     pub fn continuous_swipe(&self) -> bool {
@@ -895,7 +903,7 @@ impl Config {
             .unwrap_or(true)
     }
 
-    pub fn swipe_deceleration(&self) -> f64 {
+    pub fn raw_swipe_deceleration(&self) -> f64 {
         let config = self.inner();
         config
             .swipe
@@ -904,15 +912,18 @@ impl Config {
             .or(config.options.swipe_deceleration)
             .unwrap_or(4.0)
             .clamp(1.0, 10.0)
-            * SWIPE_DECELERATION_CALIBRATION
+    }
+
+    pub fn swipe_deceleration(&self) -> f64 {
+        self.raw_swipe_deceleration() * SWIPE_DECELERATION_CALIBRATION
     }
 
     pub fn mouse_resize_modifier(&self) -> Option<Modifiers> {
-        self.options().mouse_resize_modifier
+        self.inner().options.mouse_resize_modifier
     }
 
     pub fn ffm_disable_modifier(&self) -> Option<Modifiers> {
-        self.options().ffm_disable_modifier
+        self.inner().options.ffm_disable_modifier
     }
 
     pub fn restore_enabled(&self) -> bool {
@@ -995,66 +1006,83 @@ impl Config {
     /// forces it into view. 0.0 = always bring into view (eager),
     /// 1.0 = never move unless fully invisible (lazy). Default: 0.0.
     pub fn window_hidden_ratio(&self) -> f64 {
-        self.options()
+        self.inner()
+            .options
             .window_hidden_ratio
             .unwrap_or(0.0)
             .clamp(0.0, 1.0)
     }
 
     pub fn window_resize_cycle(&self) -> bool {
-        self.options().window_resize_cycle.unwrap_or(true)
+        self.inner().options.window_resize_cycle.unwrap_or(true)
     }
 
     /// The share of the viewport that one step resize adds or removes: the
     /// option when it is above 0 and at most 1, otherwise 0.05.
     pub fn window_resize_step(&self) -> f64 {
-        self.options()
+        self.inner()
+            .options
             .window_resize_step
             .filter(|step| step.is_finite() && *step > 0.0 && *step <= 1.0)
             .unwrap_or(0.05)
     }
 
     pub fn auto_center(&self) -> bool {
-        self.options().auto_center.is_some_and(|center| center)
+        self.inner()
+            .options
+            .auto_center
+            .is_some_and(|center| center)
     }
 
     pub fn horizontal_mouse_warp(&self) -> Option<i16> {
-        self.options().horizontal_mouse_warp
+        self.inner().options.horizontal_mouse_warp
     }
 
     /// Returns `true` if focus should follow the mouse based on the current configuration.
     /// If the configuration option is not set, it defaults to `true`.
     pub fn focus_follows_mouse(&self) -> bool {
         // Default is enabled.
-        self.options().focus_follows_mouse.is_none_or(|ffm| ffm)
+        self.inner()
+            .options
+            .focus_follows_mouse
+            .is_none_or(|ffm| ffm)
     }
 
     /// Returns `true` if the mouse cursor should follow the focused window based on the current configuration.
     /// If the configuration option is not set, it defaults to `true`.
     pub fn mouse_follows_focus(&self) -> bool {
         // Default is enabled.
-        self.options().mouse_follows_focus.is_none_or(|mff| mff)
+        self.inner()
+            .options
+            .mouse_follows_focus
+            .is_none_or(|mff| mff)
     }
 
     pub fn horizontal_mouse_warp_offset(&self) -> i32 {
-        self.options().horizontal_mouse_warp_offset.unwrap_or(0)
+        self.inner()
+            .options
+            .horizontal_mouse_warp_offset
+            .unwrap_or(0)
     }
 
     pub fn horizontal_mouse_warp_lowest_below(&self) -> bool {
-        self.options()
+        self.inner()
+            .options
             .horizontal_mouse_warp_lowest_below
             .is_some_and(|below| below)
     }
 
     pub fn remember_display_setups(&self) -> bool {
-        self.options()
+        self.inner()
+            .options
             .remember_display_setups
             .is_some_and(|remember| remember)
     }
 
     pub fn reap_empty_workspaces(&self) -> bool {
         // Default is disabled..
-        self.options()
+        self.inner()
+            .options
             .reap_empty_workspaces
             .is_some_and(|reap| reap)
     }
@@ -1062,7 +1090,8 @@ impl Config {
     pub fn native_tabs_enabled(&self) -> bool {
         // Default is enabled.
         !self
-            .options()
+            .inner()
+            .options
             .disable_native_tabs
             .is_some_and(|disabled| disabled)
     }
@@ -1085,7 +1114,8 @@ impl Config {
 
     pub fn virtual_workspace_animations(&self) -> bool {
         // Default is disabled
-        self.options()
+        self.inner()
+            .options
             .virtual_workspace_animations
             .is_some_and(|enabled| enabled)
     }
@@ -1100,13 +1130,15 @@ impl Config {
     pub fn insert_windows_mid_strip(&self) -> bool {
         // Default is disabled: appending to the end of the strip is the
         // expected behaviour, especially when moving several windows.
-        self.options()
+        self.inner()
+            .options
             .insert_windows_mid_strip
             .is_some_and(|enabled| enabled)
     }
 
     pub fn create_workspace_automatically(&self) -> bool {
-        self.options()
+        self.inner()
+            .options
             .create_virtual_workspace_automatically
             .is_some_and(|enabled| enabled)
     }
@@ -1297,10 +1329,10 @@ enum OneOrMore {
 }
 
 impl OneOrMore {
-    fn all(&self) -> Vec<&Keybinding> {
+    fn all(&self) -> &[Keybinding] {
         match self {
-            OneOrMore::Single(one) => vec![one],
-            OneOrMore::Multiple(many) => many.iter().collect::<Vec<_>>(),
+            OneOrMore::Single(one) => std::slice::from_ref(one),
+            OneOrMore::Multiple(many) => many.as_slice(),
         }
     }
 
@@ -1514,7 +1546,6 @@ pub struct MainOptions {
     pub swipe_gesture_fingers: Option<usize>,
     pub swipe_gesture_direction: Option<SwipeGestureDirection>,
 
-    #[allow(dead_code)]
     pub continuous_swipe: Option<bool>,
     pub swipe_sensitivity: Option<f64>,
     pub swipe_deceleration: Option<f64>,
@@ -3584,6 +3615,27 @@ mod lua_setup_tests {
     fn non_table_argument_is_rejected() {
         let lua = Lua::new();
         assert!(config_from_lua(&lua, mlua::Value::Integer(3)).is_err());
+    }
+
+    #[test]
+    fn setup_table_populates_ffm_disable_modifier_and_rubber_band() {
+        let config = config_from_source(
+            r#"return {
+                options = { ffm_disable_modifier = "fn + lalt" },
+                swipe = {
+                    sensitivity = 0.75,
+                    deceleration = 6.0,
+                    gesture = { rubber_band = false },
+                },
+            }"#,
+        );
+        assert_eq!(
+            config.ffm_disable_modifier(),
+            Some(Modifiers::FN | Modifiers::LALT)
+        );
+        assert!(!config.swipe_gesture_rubber_band());
+        assert!((config.raw_swipe_sensitivity() - 0.75).abs() < f64::EPSILON);
+        assert!((config.raw_swipe_deceleration() - 6.0).abs() < f64::EPSILON);
     }
 }
 

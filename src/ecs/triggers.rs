@@ -1,11 +1,11 @@
 use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut, Ref};
 use bevy::ecs::component::ComponentIdFor;
-use bevy::ecs::entity::{Entity, EntityHashMap};
+use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::lifecycle::{Add, Insert, Remove, RemovedComponents};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Added, Has, With, Without};
+use bevy::ecs::query::{Added, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{
     Commands, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
@@ -33,9 +33,9 @@ use crate::ecs::state::PaneruState;
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
     ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, Initializing, LayoutPosition,
-    Position, ReparkSuppressed, RepositionMarker, ResizeAnchor, ResizeMarker, RestoreWindowState,
-    Scrolling, SendMessageTrigger, SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio,
-    WindowProperties,
+    PendingPositionWrite, PendingResizeVerify, Position, ReparkSuppressed, RepositionMarker,
+    ResizeAnchor, ResizeMarker, RestoreWindowState, Scrolling, SendMessageTrigger,
+    SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio, WindowProperties,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{
@@ -56,12 +56,17 @@ impl ConfirmedAppFocus {
     pub(crate) fn record(&mut self, app_entity: Entity, window_id: WinID) {
         self.0.insert(app_entity, window_id);
     }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 #[derive(SystemParam)]
 pub(super) struct FocusTriggerState<'w, 's> {
     restore_guards: Query<'w, 's, (Entity, &'static RestoreFocusMarker)>,
     verifying_focus: Query<'w, 's, (), With<VerifyFocus>>,
+    floats_when_restored: Query<'w, 's, (), With<FloatsWhenRestored>>,
     focus_history: ResMut<'w, FocusHistory>,
     confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
     global_state: GlobalState<'w>,
@@ -90,7 +95,12 @@ type WindowDefaultsQueries<'w, 's> = ParamSet<
     's,
     (
         AddedWindowDefaults<'static, 'static>,
-        Query<'static, 'static, &'static WidthRatio, With<FocusedMarker>>,
+        Query<
+            'static,
+            'static,
+            (&'static Bounds, Option<&'static ResizeMarker>),
+            With<FocusedMarker>,
+        >,
     ),
 >;
 
@@ -170,9 +180,8 @@ pub(crate) fn apply_config_side_effects(
     }
 
     // Recompute passthrough keys for the currently focused window.
-    if let Some((window, _, parent)) = windows
-        .focused()
-        .and_then(|(w, e)| windows.find_parent(w.id()).map(|(w, _, p)| (w, e, p)))
+    if let Some((window, entity)) = windows.focused()
+        && let Some(parent) = windows.parent(entity)
         && let Ok(app) = applications.get(parent)
     {
         update_passthrough(window, app, config);
@@ -325,12 +334,20 @@ pub(super) fn window_focused_trigger(
     const STRAY_FOCUS_RETRY_SEC: u64 = 2;
 
     // Drain any same-frame `app.focused_window_id()` results recorded in
-    // `UpdateSet::Events` unconditionally so entries never leak across frames.
-    let mut frame_app_focus: EntityHashMap<Option<WinID>> = focus_state
+    // `UpdateSet::Events` without marking `ConfirmedAppFocus` changed when empty.
+    let mut frame_app_focus: EntityHashMap<Option<WinID>> = if focus_state
         .confirmed_focus
-        .as_mut()
-        .map(|confirmed| confirmed.0.drain().map(|(k, v)| (k, Some(v))).collect())
-        .unwrap_or_default();
+        .as_deref()
+        .is_some_and(|confirmed| !confirmed.0.is_empty())
+    {
+        focus_state
+            .confirmed_focus
+            .as_mut()
+            .map(|confirmed| confirmed.0.drain().map(|(k, v)| (k, Some(v))).collect())
+            .unwrap_or_default()
+    } else {
+        EntityHashMap::default()
+    };
 
     let initial_focused = ctx
         .windows
@@ -420,7 +437,13 @@ pub(super) fn window_focused_trigger(
             .and_then(|(_, _, managed)| managed);
         if matches!(managed, Some(Unmanaged::Hidden)) {
             if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
-                entity_commands.try_remove::<Unmanaged>();
+                if focus_state.floats_when_restored.contains(entity) {
+                    entity_commands
+                        .try_remove::<FloatsWhenRestored>()
+                        .try_insert(Unmanaged::Floating);
+                } else {
+                    entity_commands.try_remove::<Unmanaged>();
+                }
             }
             ctx.commands
                 .trigger(SendMessageTrigger(Event::WindowFocused { window_id }));
@@ -442,6 +465,9 @@ pub(super) fn window_focused_trigger(
             if owner.is_none() && strip.contains(entity) {
                 if strip.tabbed(entity)
                     && let Ok(index) = strip.index_of(entity)
+                    && strip
+                        .get(index)
+                        .is_ok_and(|column| column.top() != Some(entity))
                     && let Some(column) = strip.get_column_mut(index)
                 {
                     column.move_to_front(entity);
@@ -467,11 +493,10 @@ pub(super) fn window_focused_trigger(
         // sets FocusedMarker synchronously, so OS-confirmed events for the
         // same entity would otherwise skip the write.
         if let Some(workspace_id) = owning_workspace_id.or(active_workspace_id) {
-            let unmanaged = ctx.windows.get_managed(entity).and_then(|(_, _, u)| u);
             focus_state
                 .focus_history
-                .record(workspace_id, entity, unmanaged);
-            if !already_focused && matches!(unmanaged, Some(Unmanaged::Floating)) {
+                .record(workspace_id, entity, managed);
+            if !already_focused && matches!(managed, Some(Unmanaged::Floating)) {
                 ctx.commands
                     .trigger(crate::ecs::focus::PromoteFloatingLayer(Some(workspace_id)));
             }
@@ -564,8 +589,7 @@ pub(super) fn mission_control_trigger(
                     let focused = ctx.windows.focused().map(|(_, focused)| focused);
                     let moved_windows = active_strip
                         .strip
-                        .all_windows()
-                        .into_iter()
+                        .window_iter()
                         .filter_map(|entity| ctx.windows.get(entity).zip(Some(entity)))
                         .filter(|(window, _)| !present_windows.contains(&window.id()))
                         .collect::<Vec<_>>();
@@ -694,11 +718,11 @@ pub(super) fn dispatch_application_messages(
     mut messages: MessageReader<Event>,
     windows: Windows,
     applications: Query<(&Application, &Children)>,
-    unmanaged_query: Query<&Unmanaged>,
     floats_when_restored: Query<(), With<FloatsWhenRestored>>,
     mut commands: Commands,
 ) {
     let find_window = |window_id| windows.find(window_id);
+    let unmanaged_of = |entity| windows.get_managed(entity).and_then(|(_, _, u)| u);
 
     for event in messages.read() {
         match &event {
@@ -706,14 +730,19 @@ pub(super) fn dispatch_application_messages(
                 if let Some((_, entity)) = find_window(*window_id)
                     && let Ok(mut entity_commands) = commands.get_entity(entity)
                 {
-                    // A repeated notification keeps the marker. Any state but
-                    // floating clears one left over from an earlier minimize.
-                    match unmanaged_query.get(entity) {
-                        Ok(Unmanaged::Minimized) => {}
-                        Ok(Unmanaged::Floating) => {
+                    // A repeated notification keeps the marker. A floating
+                    // window remembers to float on restore; a hidden window
+                    // keeps whatever restore state it already carried; a tiled
+                    // window clears any stale marker.
+                    match unmanaged_of(entity) {
+                        Some(Unmanaged::Minimized) => {}
+                        Some(Unmanaged::Floating) => {
                             entity_commands.try_insert((Unmanaged::Minimized, FloatsWhenRestored));
                         }
-                        _ => {
+                        Some(Unmanaged::Hidden) => {
+                            entity_commands.try_insert(Unmanaged::Minimized);
+                        }
+                        None => {
                             entity_commands
                                 .try_remove::<FloatsWhenRestored>()
                                 .try_insert(Unmanaged::Minimized);
@@ -724,7 +753,7 @@ pub(super) fn dispatch_application_messages(
 
             Event::WindowDeminimized { window_id } => {
                 if let Some((_, entity)) = find_window(*window_id)
-                    && matches!(unmanaged_query.get(entity), Ok(Unmanaged::Minimized))
+                    && matches!(unmanaged_of(entity), Some(Unmanaged::Minimized))
                     && let Ok(mut entity_commands) = commands.get_entity(entity)
                 {
                     if floats_when_restored.contains(entity) {
@@ -744,12 +773,18 @@ pub(super) fn dispatch_application_messages(
                     continue;
                 };
                 for entity in children {
-                    // Only hide windows that are currently managed (no Unmanaged component).
-                    // Preserve existing Floating, Minimized, and Hidden states.
-                    if unmanaged_query.get(*entity).is_err()
-                        && let Ok(mut entity_commands) = commands.get_entity(*entity)
-                    {
-                        entity_commands.try_insert(Unmanaged::Hidden);
+                    if let Ok(mut entity_commands) = commands.get_entity(*entity) {
+                        match unmanaged_of(*entity) {
+                            Some(Unmanaged::Hidden | Unmanaged::Minimized) => {}
+                            Some(Unmanaged::Floating) => {
+                                entity_commands.try_insert((Unmanaged::Hidden, FloatsWhenRestored));
+                            }
+                            None => {
+                                entity_commands
+                                    .try_remove::<FloatsWhenRestored>()
+                                    .try_insert(Unmanaged::Hidden);
+                            }
+                        }
                     }
                 }
             }
@@ -762,11 +797,17 @@ pub(super) fn dispatch_application_messages(
                 };
                 for entity in children {
                     // Only restore windows that were hidden by the app hide/show cycle.
-                    // Preserve Floating and Minimized states.
-                    if matches!(unmanaged_query.get(*entity), Ok(Unmanaged::Hidden))
+                    // Preserve Minimized states and restore Floating windows as floating.
+                    if matches!(unmanaged_of(*entity), Some(Unmanaged::Hidden))
                         && let Ok(mut entity_commands) = commands.get_entity(*entity)
                     {
-                        entity_commands.try_remove::<Unmanaged>();
+                        if floats_when_restored.contains(*entity) {
+                            entity_commands
+                                .try_remove::<FloatsWhenRestored>()
+                                .try_insert(Unmanaged::Floating);
+                        } else {
+                            entity_commands.try_remove::<Unmanaged>();
+                        }
                     }
                 }
             }
@@ -867,8 +908,8 @@ pub(super) fn window_unmanaged_trigger(
     };
     let Some((_, app)) = ctx
         .windows
-        .find_parent(window.id())
-        .and_then(|(_, _, parent)| apps.get(parent).ok())
+        .parent(entity)
+        .and_then(|parent| apps.get(parent).ok())
     else {
         return;
     };
@@ -930,7 +971,7 @@ fn remember_managed_strip(
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_minimized_trigger(
-    trigger: On<Add<Unmanaged>>,
+    trigger: On<Insert<Unmanaged>>,
     mut workspaces: RemovableStrips,
     displays: DisplayViewports,
     active_display: Single<&Display, With<ActiveDisplayMarker>>,
@@ -945,13 +986,16 @@ pub(super) fn window_minimized_trigger(
         debug!("Entity {entity} is minimized or hidden.");
         let display_bounds = active_display.bounds();
         let opener = openers.get(entity).ok().map(|opened| opened.0);
-        if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
-            entity_commands.try_remove::<(OpenedFrom, VerifyWindowPosition, ReparkSuppressed)>();
-        }
-
         let focused = (!global_state.initializing())
             .then(|| ctx.windows.focused().map(|(_, focused)| focused))
             .flatten();
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+            entity_commands.try_remove::<(OpenedFrom, VerifyWindowPosition, ReparkSuppressed)>();
+            if focused == Some(entity) {
+                entity_commands.try_remove::<FocusedMarker>();
+            }
+        }
+
         for mut item in &mut workspaces {
             if item.active {
                 give_away_focus(
@@ -993,9 +1037,8 @@ fn apply_retile_defaults(
     // Re-managing an existing window (e.g. after un-floating it) retains
     // its width under the dynamic rule. Fixed rules keep their old behavior.
     if let Some(width_ratio) = properties.fixed_width_ratio() {
-        let (_, pad_right, _, pad_left) = ctx.config.edge_padding();
-        let padded_width = display_bounds.width() - pad_left - pad_right;
-        let width = round_px(f64::from(padded_width) * width_ratio);
+        // `display_bounds` is the display's viewport, padding already out.
+        let width = round_px(f64::from(display_bounds.width()) * width_ratio);
         let height = display_bounds.height();
         ctx.commands.resize_entity(entity, Size::new(width, height));
     }
@@ -1055,8 +1098,8 @@ pub(super) fn window_managed_trigger(
     if let Some(window) = ctx.windows.get(entity)
         && let Some((_, app)) = ctx
             .windows
-            .find_parent(window.id())
-            .and_then(|(_, _, parent)| apps.get(parent).ok())
+            .parent(entity)
+            .and_then(|parent| apps.get(parent).ok())
     {
         let properties = WindowProperties::new(app, window, &ctx.config);
 
@@ -1069,7 +1112,9 @@ pub(super) fn window_managed_trigger(
     }
 
     for (_, mut strip, _, _) in &mut workspaces {
-        strip.remove(entity);
+        if strip.contains(entity) {
+            strip.remove(entity);
+        }
     }
 
     // The strip the window ended up in, and whether that strip is the one
@@ -1382,8 +1427,8 @@ pub(super) fn spawn_window_trigger(
             warn!("Error observing window {window_id}.");
         }
 
-        // update_frame expands the OS rect by the per-window padding, so calling it *after*
-        // set_padding produces the correct logical frame for the ECS components below.
+        // Initial AX frame before per-window padding rules run in
+        // `apply_window_defaults`, where `set_padding` adjusts the cached frame.
         let Ok(frame) = window.update_frame().inspect_err(|err| error!("{err}")) else {
             continue;
         };
@@ -1449,7 +1494,19 @@ pub(super) fn apply_window_defaults(
     config: Res<Config>,
     initializing: Option<Res<Initializing>>,
 ) {
-    let focused_ratio = windows.p1().single().ok().map(|ratio| ratio.0);
+    // A rule's width, and what the focused window leaves of it, is a share of
+    // the padded viewport. Prefer any in-flight `ResizeMarker` so a spawn
+    // mid-animation complements the target width rather than an intermediate frame.
+    let display_width = f64::from(active_display.bounds().width());
+    let viewport_width = f64::from(active_display.actual_bounds(&config).width());
+    let focused_ratio = (viewport_width > 0.0)
+        .then(|| {
+            windows.p1().single().ok().map(|(bounds, resize)| {
+                let width = resize.map_or(bounds.0.x, |resize| resize.0.x);
+                f64::from(width) / viewport_width
+            })
+        })
+        .flatten();
     for (ref mut window, mut position, mut bounds, mut width_ratio, child) in windows.p0() {
         let Ok((_, app)) = apps.get(child.parent()) else {
             continue;
@@ -1477,28 +1534,28 @@ pub(super) fn apply_window_defaults(
         let (hpadding, vpadding) = clamped_window_padding(&properties);
         window.set_padding(WindowPadding::Vertical(vpadding));
         window.set_padding(WindowPadding::Horizontal(hpadding));
-        let display_width = f64::from(active_display.bounds().width());
-        if let Ok(frame) = window.update_frame() {
-            position.0 = frame.min;
-            bounds.bypass_change_detection().0 = frame.size();
-            width_ratio.0 = f64::from(frame.width()) / display_width;
-        }
+        let frame = window.frame();
+        position.0 = frame.min;
+        bounds.bypass_change_detection().0 = frame.size();
+        width_ratio.0 = f64::from(frame.width()) / display_width;
 
         // Apply configured width AFTER update_frame so it isn't overwritten.
-        // WidthRatio and commit_window_size use the display's raw bounds.
+        // A rule's width is of the padded viewport, as a preset's is.
         // Safe during init: this only resizes, it doesn't reposition, so a
         // window on an inactive display stays put.
         if let Some(width) = properties.width_ratio(focused_ratio) {
-            let new_width = round_px(display_width * width);
-            let height = window.frame().height();
-            window.resize(Size::new(new_width, height));
-            // `WindowOS::resize` already reads back the post-clamp AX frame
-            // (including any app-enforced minimum width), so reuse `window.frame()`
-            // instead of issuing a redundant AX IPC round-trip.
-            let frame = window.frame();
-            position.0 = frame.min;
-            bounds.bypass_change_detection().0 = frame.size();
-            width_ratio.0 = f64::from(frame.width()) / display_width;
+            let new_width = round_px(viewport_width * width);
+            if new_width > 0 {
+                let height = window.frame().height();
+                window.resize(Size::new(new_width, height));
+                // `WindowOS::resize` already reads back the post-clamp AX frame
+                // (including any app-enforced minimum width), so reuse `window.frame()`
+                // instead of issuing a redundant AX IPC round-trip.
+                let frame = window.frame();
+                position.0 = frame.min;
+                bounds.bypass_change_detection().0 = frame.size();
+                width_ratio.0 = f64::from(frame.width()) / display_width;
+            }
         }
     }
 }
@@ -1601,11 +1658,10 @@ pub(super) fn apply_window_positions(
             continue;
         }
 
-        let Some((window, _, parent)) = ctx
-            .windows
-            .get(entity)
-            .and_then(|window| ctx.windows.find_parent(window.id()))
-        else {
+        let Some(window) = ctx.windows.get(entity) else {
+            continue;
+        };
+        let Some(parent) = ctx.windows.parent(entity) else {
             continue;
         };
         let Ok(app) = apps.get(parent) else {
@@ -1897,6 +1953,7 @@ type ResizedWindows<'w, 's> = Query<
         &'static mut Bounds,
         Option<&'static ResizeAnchor>,
         Has<FocusedMarker>,
+        Option<&'static Unmanaged>,
     ),
 >;
 
@@ -1910,6 +1967,10 @@ type RefusedResizes<'w, 's> = Populated<
         &'static mut AwaitResize,
     ),
 >;
+
+/// Windows whose real frame still trails the layout.
+type UnsettledWindows<'w, 's> =
+    Query<'w, 's, (), Or<(With<ResizeMarker>, With<PendingPositionWrite>)>>;
 
 /// Records the center a window resizes around. That is the center of where the
 /// window is moving to, so a resize during a strip animation keeps the place
@@ -1946,26 +2007,47 @@ pub(super) fn record_resize_anchor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn window_resize_verifier(
     mut removed: RemovedComponents<ResizeMarker>,
+    deferred: Query<Entity, (With<PendingResizeVerify>, Without<PendingPositionWrite>)>,
     resizing: Query<(), With<ResizeMarker>>,
+    writing: Query<(), With<PendingPositionWrite>>,
+    drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizedWindows,
     layout_strips: Query<&LayoutStrip>,
     mut commands: Commands,
 ) {
     use std::cmp::Ordering;
-    for entity in removed.read() {
-        if resizing.contains(entity) {
+    let mut seen = EntityHashSet::default();
+    for entity in deferred.iter().chain(removed.read()) {
+        if !seen.insert(entity) {
+            continue;
+        }
+        if resizing.contains(entity) || drag.holds(entity) {
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_remove::<PendingResizeVerify>();
+            }
+            continue;
+        }
+        if writing.contains(entity) {
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(PendingResizeVerify);
+            }
             continue;
         }
         let Ok(mut entity_commands) = commands.get_entity(entity) else {
             continue;
         };
-        entity_commands.try_remove::<ResizeAnchor>();
-        let Ok((mut window, position, reposition, mut bounds, anchor, _)) = windows.get_mut(entity)
+        entity_commands.try_remove::<(ResizeAnchor, PendingResizeVerify)>();
+        let Ok((mut window, position, reposition, mut bounds, anchor, _, unmanaged)) =
+            windows.get_mut(entity)
         else {
             continue;
         };
+        if matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden)) {
+            continue;
+        }
         let Ok(frame) = window.update_frame() else {
             continue;
         };
@@ -2014,7 +2096,7 @@ pub(super) fn window_resize_verifier(
             let get_window_frame = |entity| {
                 windows
                     .get(entity)
-                    .map(|(_, position, _, bounds, _, _)| {
+                    .map(|(_, position, _, bounds, _, _, _)| {
                         IRect::from_corners(position.0, position.0 + bounds.0)
                     })
                     .ok()
@@ -2043,7 +2125,7 @@ pub(super) fn window_resize_verifier(
 pub(super) fn settle_refused_resize(
     mut waiting: RefusedResizes,
     mut windows: ResizedWindows,
-    resizing: Query<(), With<ResizeMarker>>,
+    unsettled: UnsettledWindows,
     layout_strips: Query<&LayoutStrip>,
     time: Res<Time>,
     mut commands: Commands,
@@ -2058,10 +2140,11 @@ pub(super) fn settle_refused_resize(
                 .ok()
                 .and_then(|idx| strip.get(idx).ok())
         });
-        if column
-            .as_ref()
-            .is_some_and(|column| column.window_iter().any(|member| resizing.contains(member)))
-        {
+        if column.as_ref().is_some_and(|column| {
+            column
+                .window_iter()
+                .any(|member| unsettled.contains(member))
+        }) {
             continue;
         }
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
@@ -2076,7 +2159,7 @@ pub(super) fn settle_refused_resize(
         let mut complete = true;
         let mut column_width = 0;
         for member in column.window_iter() {
-            let Ok((mut window, position, reposition, mut bounds, _, focused)) =
+            let Ok((mut window, position, reposition, mut bounds, _, focused, _)) =
                 windows.get_mut(member)
             else {
                 complete = false;
@@ -2104,7 +2187,7 @@ pub(super) fn settle_refused_resize(
         // Layout uses the master's width for every stack member. Keep the
         // widest accepted width so a refusing sibling cannot be overwritten.
         for member in column.window_iter() {
-            if let Ok((_, _, _, mut bounds, _, _)) = windows.get_mut(member)
+            if let Ok((_, _, _, mut bounds, _, _, _)) = windows.get_mut(member)
                 && bounds.0.x != column_width
             {
                 bounds.0.x = column_width;

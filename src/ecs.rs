@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use bevy::app::{AppExit, First, Last, PostUpdate, PreUpdate, Startup};
 use bevy::ecs::change_detection::DetectChanges;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
-use bevy::ecs::message::Messages;
+use bevy::ecs::message::{Message, Messages};
 use bevy::ecs::query::{Added, Changed, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::SystemCondition;
@@ -35,8 +36,10 @@ use crate::errors::Result;
 use crate::events::{Event, EventSender, InputEvent, OverviewEvent};
 #[cfg(feature = "lua")]
 use crate::lua;
+use crate::manager::position_writer::ThreadedWriter;
 use crate::manager::{
-    Application, Origin, ProcessApi, Size, Window, WindowManager, WindowManagerApi, WindowManagerOS,
+    Application, Origin, PositionWriter, ProcessApi, Size, Window, WindowManager, WindowManagerApi,
+    WindowManagerOS,
 };
 use crate::overlay::{FlashMessageManager, OverlayManager, TabIndicatorManager};
 use crate::platform::{Modifiers, PlatformCallbacks, WinID, WorkspaceId};
@@ -185,9 +188,11 @@ pub fn register_systems(app: &mut bevy::app::App) {
                           strip_changed: OverlayStripChanged,
                           mut scrolling_removed: RemovedComponents<Scrolling>,
                           focus_gained: Query<(), Added<FocusedMarker>>,
+                          mut focus_removed: RemovedComponents<FocusedMarker>,
                           workspace_changed: Query<(), Added<ActiveWorkspaceMarker>>,
                           focused_moved: OverlayFocusedMoved| {
         let scrolling_ended = scrolling_removed.read().count() > 0;
+        let focus_lost = focus_removed.read().count() > 0;
         let dragging = drag.is_some_and(|drag| drag.dragging());
         let drag_toggled = dragging != *was_dragging;
         *was_dragging = dragging;
@@ -204,6 +209,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                             || scrolling_ended
                             || !strip_changed.is_empty()
                             || !focus_gained.is_empty()
+                            || focus_lost
                             || !workspace_changed.is_empty()
                             || !focused_moved.is_empty()))))
     };
@@ -283,6 +289,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
     // double-buffered and dropped after a frame like any other message stream.
     app.add_message::<InputEvent>();
     app.add_message::<OverviewEvent>();
+    app.add_message::<RecheckFrameEvent>();
     // Sample Bevy time after the blocking OS wait, so this frame uses its own
     // elapsed interval rather than the previous frame's sleep.
     app.add_systems(
@@ -294,11 +301,21 @@ pub fn register_systems(app: &mut bevy::app::App) {
     app.add_systems(
         PreUpdate,
         (
-            systems::demux_input_events.in_set(PreUpdateSet::Demux),
+            systems::demux_input_events
+                .in_set(PreUpdateSet::Demux)
+                .run_if(on_message::<Event>),
+            (
+                systems::settle_position_writes::<Without<CommitAfterWrite>>,
+                systems::recheck_settled_frames,
+            )
+                .chain()
+                .in_set(PreUpdateSet::Demux),
             // Read creation notifications in the same frame that pumps them.
             // Otherwise an idle pump can wait up to its next timeout before
             // the first resize of a newly visible window.
-            systems::window_creation_event.in_set(PreUpdateSet::Dispatch),
+            systems::window_creation_event
+                .in_set(PreUpdateSet::Dispatch)
+                .run_if(on_message::<Event>),
         ),
     );
     app.add_systems(
@@ -309,6 +326,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 systems::window_moved_update_frame,
             )
                 .chain()
+                .run_if(on_message::<Event>.or_eager(on_message::<RecheckFrameEvent>))
                 .run_if(not_swiping),
             workspace::verify_pending_destroys
                 .run_if(not(resource_exists::<Initializing>))
@@ -322,7 +340,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 .run_if(not(resource_exists::<restore::SessionRestore>))
                 .run_if(|reconcile: Res<display::DisplayReconcileState>| reconcile.is_idle())
                 .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
-            systems::auto_discover_unmanaged_focused_windows,
+            systems::auto_discover_unmanaged_focused_windows.run_if(on_message::<Event>),
             systems::retry_front_switch,
         )
             .in_set(UpdateSet::Events),
@@ -367,7 +385,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
             systems::update_low_power_state
                 .run_if(resource_exists::<LowPowerMode>)
                 .run_if(on_timer(LOW_POWER_MODE_CHECK)),
-            restore::tick_restore_grace,
+            restore::tick_restore_grace.run_if(resource_exists::<restore::SessionRestore>),
             state::periodic_state_save
                 .run_if(resource_exists::<state::LayoutStateFile>)
                 .run_if(not(resource_exists::<Initializing>))
@@ -386,10 +404,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
         (
             systems::animate_entities,
             systems::animate_resize_entities,
+            systems::settle_position_writes::<With<CommitAfterWrite>>,
             systems::commit_window_shrink.run_if(not(resource_exists::<Initializing>)),
             systems::commit_window_position.run_if(not(resource_exists::<Initializing>)),
             systems::verify_window_position.run_if(not(resource_exists::<Initializing>)),
             systems::commit_window_size.run_if(not(resource_exists::<Initializing>)),
+            systems::finish_deferred_commits,
             systems::restore_enhanced_ui.run_if(crate::manager::enhanced_ui_restore_pending),
         )
             .chain()
@@ -418,7 +438,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
     // The runner exits only once the whole frame has run, so cleanup has to
     // come after every system that writes window frames, or a running
     // animation overwrites the frames it restores.
-    app.add_systems(Last, systems::cleanup_on_exit.run_if(on_message::<AppExit>));
+    app.add_systems(
+        Last,
+        (systems::stop_position_writes, systems::cleanup_on_exit)
+            .chain()
+            .run_if(on_message::<AppExit>),
+    );
 }
 
 /// Registers all the event triggers for the window manager.
@@ -430,21 +455,33 @@ pub fn register_triggers(app: &mut bevy::app::App) {
             .in_set(PreUpdateSet::Dispatch)
             .run_if(on_message::<Event>),
     );
+    let resize_verify_needed = |mut removed: RemovedComponents<ResizeMarker>,
+                                deferred: Query<
+        (),
+        (With<PendingResizeVerify>, Without<PendingPositionWrite>),
+    >| { removed.read().count() > 0 || !deferred.is_empty() };
+    let focus_trigger_needed =
+        on_message::<Event>.or_eager(|confirmed: Option<Res<triggers::ConfirmedAppFocus>>| {
+            confirmed.is_some_and(|confirmed| !confirmed.is_empty())
+        });
     app.add_systems(
         Update,
         (
-            triggers::front_switched_trigger,
-            triggers::mission_control_trigger,
-            triggers::application_event_trigger,
-            triggers::dispatch_application_messages,
-            triggers::window_destroyed_trigger,
-            triggers::refresh_configuration_trigger,
+            (
+                triggers::front_switched_trigger,
+                triggers::mission_control_trigger,
+                triggers::application_event_trigger,
+                triggers::dispatch_application_messages,
+                triggers::window_destroyed_trigger,
+                triggers::refresh_configuration_trigger,
+                triggers::theme_change_trigger,
+            )
+                .run_if(on_message::<Event>),
             triggers::refresh_window_padding
                 .after(triggers::refresh_configuration_trigger)
                 .run_if(resource_changed::<Config>)
                 .run_if(not(resource_exists::<Initializing>)),
-            triggers::theme_change_trigger,
-            triggers::window_resize_verifier,
+            triggers::window_resize_verifier.run_if(resize_verify_needed),
             triggers::settle_refused_resize.after(triggers::window_resize_verifier),
         )
             .in_set(UpdateSet::Events),
@@ -453,7 +490,8 @@ pub fn register_triggers(app: &mut bevy::app::App) {
         Update,
         triggers::window_focused_trigger
             .in_set(UpdateSet::Focus)
-            .before(focus::fix_window_size_on_focus),
+            .before(focus::fix_window_size_on_focus)
+            .run_if(focus_trigger_needed),
     );
     app.add_observer(triggers::window_unmanaged_trigger)
         .add_observer(triggers::window_managed_trigger)
@@ -518,6 +556,49 @@ pub struct AwaitResize {
 /// puts the window back where it was.
 #[derive(Component, Debug)]
 pub struct ResizeAnchor(pub i32);
+
+/// A window whose last move is still with the [`PositionWriter`]. Its real
+/// frame trails [`Position`], so systems neither read that frame nor resize
+/// the window until the move has landed.
+///
+/// [`PositionWriter`]: crate::manager::PositionWriter
+#[derive(Component)]
+pub struct PendingPositionWrite;
+
+/// A window that also needs a resize, found while a move was still pending.
+/// Position and size are committed together once the move has landed.
+#[derive(Component)]
+pub struct CommitAfterWrite;
+
+/// The app reported a move that was not read, because the window or its strip
+/// was still moving. The frame is read once everything has settled.
+#[derive(Component)]
+pub struct RecheckPosition;
+
+/// Like [`RecheckPosition`], for a reported resize.
+#[derive(Component)]
+pub struct RecheckSize;
+
+/// Deferred [`VerifyWindowSize`] check queued when a window gained focus while
+/// a position write was still pending. Kept separate from [`RecheckSize`] so it
+/// never fabricates a `WindowResized` event or triggers edge-resize strip shifts.
+#[derive(Component)]
+pub struct PendingSizeVerify;
+
+/// Deferred resize verification queued when `ResizeMarker` finished while a
+/// position write was still pending.
+#[derive(Component)]
+pub struct PendingResizeVerify;
+
+/// Internal recheck requests emitted by [`systems::recheck_settled_frames`]
+/// once a window and the layout have come to rest. Kept off the global
+/// [`Event`] stream so Lua hooks and query subscribers do not receive
+/// duplicate `WindowMoved` / `WindowResized` notifications.
+#[derive(Message)]
+pub(crate) enum RecheckFrameEvent {
+    Moved(WinID),
+    Resized(WinID),
+}
 
 /// Marker component indicating that windows around the marked entity need to be reshuffled.
 #[derive(Component)]
@@ -619,9 +700,10 @@ pub enum Unmanaged {
     Hidden,
 }
 
-/// Marks a minimized window that floated before it was minimized, because
-/// `Unmanaged::Minimized` replaced its `Unmanaged::Floating`. Restoring the
-/// window floats it again instead of tiling it.
+/// Marks a minimized or hidden window that floated before it left the screen,
+/// because `Unmanaged::Minimized` or `Unmanaged::Hidden` replaced its
+/// `Unmanaged::Floating`. Restoring the window floats it again instead of
+/// tiling it.
 #[derive(Component, Debug)]
 pub struct FloatsWhenRestored;
 
@@ -772,7 +854,7 @@ pub struct VerifyFocus {
 #[derive(Component)]
 pub struct BruteforceWindows(Task<Vec<Window>>);
 
-#[derive(Component, Debug)]
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockPosition {
     Bottom(i32),
     Left(i32),
@@ -1167,6 +1249,9 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         .add_message::<Event>()
         .insert_resource(Time::<Virtual>::from_max_delta(Duration::from_secs(10)))
         .insert_resource(WindowManager(window_manager))
+        .insert_resource(PositionWriter(Box::new(ThreadedWriter::with_waker(
+            Arc::clone(sender.waker()),
+        ))))
         .insert_resource(SkipReshuffle(false))
         .insert_resource(SystemTheme {
             is_dark: crate::util::is_dark_mode(),
@@ -1374,7 +1459,7 @@ impl WindowProperties {
 mod tests {
     use std::time::Duration;
 
-    use super::SystemTheme;
+    use super::{FloatsWhenRestored, FocusedMarker, SystemTheme, Unmanaged};
     use crate::{config::Config, tests::TestHarness};
     use bevy::prelude::*;
 
@@ -1571,6 +1656,214 @@ mod tests {
             overlays_last_run(&harness),
             before_end,
             "overlay must rerun to reappear when title-bar drag ends"
+        );
+    }
+
+    #[test]
+    fn overlays_hide_without_a_focused_window() {
+        use crate::overlay::OverlayManager;
+
+        let mut harness = TestHarness::new()
+            .with_config(border_config(true))
+            .with_windows(1);
+        harness
+            .world()
+            .insert_non_send(OverlayManager::new_headless());
+        harness.advance(Duration::from_secs(1));
+        assert!(
+            !harness.world().non_send::<OverlayManager>().is_hidden(),
+            "overlay must be visible while a window is focused"
+        );
+
+        harness.mock_state.os_close_window(0);
+        harness.advance(Duration::from_secs(1));
+        assert!(harness.world().non_send::<OverlayManager>().is_hidden());
+    }
+
+    #[test]
+    fn overlays_rerun_when_the_focused_floating_window_closes() {
+        use crate::commands::{Command, Operation};
+        use crate::events::Event;
+
+        let mut harness = TestHarness::new()
+            .with_config(border_config(true))
+            .with_windows(1);
+        harness.advance(Duration::from_secs(1));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Manage),
+        });
+        harness.advance(Duration::from_secs(1));
+
+        let before = overlays_last_run(&harness);
+        harness.mock_state.os_close_window(0);
+        harness.advance(Duration::from_secs(1));
+        assert_ne!(overlays_last_run(&harness), before);
+    }
+
+    #[test]
+    fn overlays_hide_when_lone_floating_window_minimizes_or_hides() {
+        use crate::commands::{Command, Operation};
+        use crate::events::Event;
+        use crate::overlay::OverlayManager;
+        use crate::tests::TEST_PROCESS_ID;
+
+        let mut harness = TestHarness::new()
+            .with_config(border_config(true))
+            .with_windows(1);
+        harness
+            .world()
+            .insert_non_send(OverlayManager::new_headless());
+        harness.advance(Duration::from_secs(1));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Manage),
+        });
+        harness.advance(Duration::from_secs(1));
+        assert!(!harness.world().non_send::<OverlayManager>().is_hidden());
+
+        // Minimizing the lone floating window clears FocusedMarker and hides overlays.
+        harness.mock_state.os_minimize_window(0, true);
+        harness.advance(Duration::from_millis(500));
+        assert!(
+            harness.world().non_send::<OverlayManager>().is_hidden(),
+            "overlay must hide when lone floating window minimizes"
+        );
+        let entity = harness
+            .world()
+            .query_filtered::<Entity, With<crate::manager::Window>>()
+            .single(harness.world())
+            .expect("window 0");
+        assert!(harness.world().get::<FocusedMarker>(entity).is_none());
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(entity),
+            Some(Unmanaged::Minimized)
+        ));
+        assert!(harness.world().get::<FloatsWhenRestored>(entity).is_some());
+
+        // Deminimizing restores floating state and re-shows overlays on focus.
+        harness.mock_state.os_minimize_window(0, false);
+        harness
+            .world()
+            .write_message(Event::WindowFocused { window_id: 0 });
+        harness.advance(Duration::from_millis(500));
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(entity),
+            Some(Unmanaged::Floating)
+        ));
+        assert!(harness.world().get::<FloatsWhenRestored>(entity).is_none());
+        assert!(!harness.world().non_send::<OverlayManager>().is_hidden());
+
+        // Hiding the app hides the lone floating window and hides overlays.
+        harness.world().write_message(Event::ApplicationHidden {
+            pid: TEST_PROCESS_ID,
+        });
+        harness.advance(Duration::from_millis(500));
+        assert!(
+            harness.world().non_send::<OverlayManager>().is_hidden(),
+            "overlay must hide when lone floating window's app hides"
+        );
+        assert!(harness.world().get::<FocusedMarker>(entity).is_none());
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(entity),
+            Some(Unmanaged::Hidden)
+        ));
+        assert!(harness.world().get::<FloatsWhenRestored>(entity).is_some());
+
+        // Unhiding restores floating state without re-tiling.
+        harness.world().write_message(Event::ApplicationVisible {
+            pid: TEST_PROCESS_ID,
+        });
+        harness
+            .world()
+            .write_message(Event::WindowFocused { window_id: 0 });
+        harness.advance(Duration::from_millis(500));
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(entity),
+            Some(Unmanaged::Floating)
+        ));
+        assert!(harness.world().get::<FloatsWhenRestored>(entity).is_none());
+        assert!(!harness.world().non_send::<OverlayManager>().is_hidden());
+    }
+
+    #[test]
+    fn minimized_floating_window_hands_focus_to_tiled_and_external_focus_keeps_hidden_float() {
+        use bevy::app::AppExit;
+        use bevy::ecs::system::RunSystemOnce as _;
+
+        use crate::commands::{Command, Operation};
+        use crate::events::Event;
+        use crate::tests::TEST_PROCESS_ID;
+
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.advance(Duration::from_millis(500));
+        // Float the focused window 0 while window 1 stays tiled.
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Manage),
+        });
+        harness.advance(Duration::from_millis(500));
+
+        // Minimizing focused floating window 0 hands focus to tiled window 1.
+        harness.mock_state.os_minimize_window(0, true);
+        harness.advance(Duration::from_millis(500));
+        let focused_id = harness
+            .world()
+            .query_filtered::<&crate::manager::Window, With<FocusedMarker>>()
+            .single(harness.world())
+            .map(|window| window.id())
+            .ok();
+        assert_eq!(focused_id, Some(1));
+
+        // Deminimize window 0, then hide the app and verify exit cleanup leaves
+        // the hidden floating window at its floating origin.
+        harness.mock_state.os_minimize_window(0, false);
+        harness.advance(Duration::from_millis(200));
+        let floating_frame = harness.mock_state.create_window(0).frame();
+        harness.world().write_message(Event::ApplicationHidden {
+            pid: TEST_PROCESS_ID,
+        });
+        harness.advance(Duration::from_millis(200));
+
+        // External WindowFocused before ApplicationVisible restores floating, not tiled.
+        let win0_entity = harness
+            .world()
+            .query::<(Entity, &crate::manager::Window)>()
+            .iter(harness.world())
+            .find_map(|(e, w)| (w.id() == 0).then_some(e))
+            .expect("window 0");
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(win0_entity),
+            Some(Unmanaged::Hidden)
+        ));
+        assert!(
+            harness
+                .world()
+                .get::<FloatsWhenRestored>(win0_entity)
+                .is_some()
+        );
+
+        // Exit cleanup while hidden must not center a window that was floating.
+        harness.world().write_message(AppExit::Success);
+        harness
+            .world()
+            .run_system_once(super::systems::cleanup_on_exit)
+            .expect("running cleanup_on_exit");
+        assert_eq!(
+            harness.mock_state.create_window(0).frame(),
+            floating_frame,
+            "cleanup_on_exit must not center a hidden floating window"
+        );
+
+        // External WindowFocused restores Unmanaged::Floating instead of tiling.
+        harness.mock_state.focus_window(0);
+        harness.advance(Duration::from_millis(300));
+        assert!(matches!(
+            harness.world().get::<Unmanaged>(win0_entity),
+            Some(Unmanaged::Floating)
+        ));
+        assert!(
+            harness
+                .world()
+                .get::<FloatsWhenRestored>(win0_entity)
+                .is_none()
         );
     }
 

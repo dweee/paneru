@@ -3,7 +3,7 @@ use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut};
 use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::message::{MessageReader, MessageWriter};
-use bevy::ecs::query::{Added, Changed, Has, Or, With, Without};
+use bevy::ecs::query::{Added, Changed, Has, Or, QueryFilter, With, Without};
 use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
@@ -25,19 +25,19 @@ use super::{
 
 use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
-use crate::ecs::display::FloatingLayer;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER, StackItem};
-use crate::ecs::params::{FrameActivity, Windows};
+use crate::ecs::params::{FrameActivity, LayoutMotion, Windows};
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
-    LowPowerMode, MissionControlActive, ParkedTabMarker, Position, ReadDisplayProperties,
-    RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged,
-    WidthRatio, WindowProperties,
+    ActiveWorkspaceMarker, Bounds, BruteforceWindows, CommitAfterWrite, FlashMessage,
+    FloatsWhenRestored, FocusedMarker, Initializing, LowPowerMode, MissionControlActive,
+    ParkedTabMarker, PendingPositionWrite, Position, ReadDisplayProperties, RecheckFrameEvent,
+    RecheckPosition, RecheckSize, RestoreWindowState, Scrolling, SendMessageTrigger,
+    SpawnCommandsExt, SystemTheme, Unmanaged, WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
-    Application, Display, Origin, Process, ProcessApi, Size, Window, WindowManager, WindowOS,
-    bruteforce_windows,
+    Application, Display, Origin, PositionWriter, Process, ProcessApi, Size, Window, WindowManager,
+    WindowOS, bruteforce_windows,
 };
 use crate::overlay::{FlashMessageManager, OverlayManager, TabIndicatorGroup, TabIndicatorManager};
 use crate::platform::input::TapHealth;
@@ -227,8 +227,21 @@ type MovableWindows<'w, 's> = Query<
         Has<VerifyWindowPosition>,
         Has<ParkedTabMarker>,
         Option<&'static ReparkSuppressed>,
+        Has<PendingPositionWrite>,
     ),
     Without<LayoutStrip>,
+>;
+
+/// Whether a strip is parked, animating to a new offset, or scrolling.
+type StripMotion<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static LayoutStrip,
+        Has<crate::ecs::workspace::PreviousStripPosition>,
+        Has<RepositionMarker>,
+        Has<Scrolling>,
+    ),
 >;
 
 /// Windows as the resize handler rewrites them: the OS handle to re-read the
@@ -244,6 +257,7 @@ type ResizableWindows<'w, 's> = Query<
         &'static mut Bounds,
         Option<&'static Unmanaged>,
         Has<ResizeMarker>,
+        Has<PendingPositionWrite>,
     ),
     Without<LayoutStrip>,
 >;
@@ -320,7 +334,6 @@ pub fn gather_displays(window_manager: Res<WindowManager>, mut commands: Command
         for id in workspaces {
             let active = id == active_space;
             commands.spawn_layout_strip(LayoutStrip::new(id, 0), origin.0, entity, active);
-            commands.spawn((FloatingLayer::new(id), ChildOf(entity)));
         }
     }
 }
@@ -1159,12 +1172,22 @@ pub(crate) fn pump_events(
     };
 
     // Paced passes wait for the display. Idle passes retain the event-driven
-    // timeout so input or IPC can wake them immediately.
+    // timeout so input or IPC can wake them immediately, clamped to any
+    // pending deferred restore or desktop poll deadline before sleeping.
     let paced_display = activity
         .has_layout_motion()
         .then(|| active_display.single().ok().map(Display::id))
         .flatten();
-    platform.pump_cocoa_event_loop(f64::from(*timeout) / 1000.0, paced_display);
+    let wait_ms = (*timeout)
+        .min(crate::manager::next_enhanced_ui_restore_timeout_ms().unwrap_or(u32::MAX))
+        .min(activity.desktop_poll_timeout_ms().unwrap_or(u32::MAX))
+        .min(activity.pending_focus_timeout_ms().unwrap_or(u32::MAX))
+        .min(
+            activity
+                .pending_viewport_refresh_timeout_ms()
+                .unwrap_or(u32::MAX),
+        );
+    platform.pump_cocoa_event_loop(f64::from(wait_ms) / 1000.0, paced_display);
 
     let deadline = Instant::now() + PUMP_BUDGET;
     let mut received_events = Vec::new();
@@ -1220,12 +1243,6 @@ pub(crate) fn pump_events(
             LOOP_MAX_TIMEOUT_MS
         };
         *timeout = next_pump_timeout(*timeout, timeout_limit);
-        if let Some(restore_ms) = crate::manager::next_enhanced_ui_restore_timeout_ms() {
-            *timeout = (*timeout).min(restore_ms);
-        }
-        if let Some(desktop_poll_ms) = activity.desktop_poll_timeout_ms() {
-            *timeout = (*timeout).min(desktop_poll_ms);
-        }
     } else {
         // Still backed up: come straight back rather than sleeping on it.
         *timeout = LOOP_TIMEOUT_STEP;
@@ -1247,23 +1264,31 @@ pub(crate) fn pump_events(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn window_resized_update_frame(
     mut messages: MessageReader<Event>,
+    mut rechecks: MessageReader<RecheckFrameEvent>,
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut windows: ResizableWindows,
     mut workspaces: Query<(&LayoutStrip, &mut Position)>,
+    mut commands: Commands,
 ) {
     let mut seen: Vec<WinID> = Vec::new();
-    for event in messages.read() {
-        let Event::WindowResized { window_id } = event else {
-            continue;
-        };
-        if seen.contains(window_id) {
+    let window_ids = messages
+        .read()
+        .filter_map(|event| match event {
+            Event::WindowResized { window_id } => Some(*window_id),
+            _ => None,
+        })
+        .chain(rechecks.read().filter_map(|event| match event {
+            RecheckFrameEvent::Resized(window_id) => Some(*window_id),
+            RecheckFrameEvent::Moved(_) => None,
+        }));
+    for window_id in window_ids {
+        if seen.contains(&window_id) {
             continue;
         }
-        seen.push(*window_id);
+        seen.push(window_id);
 
-        let Some((mut window, entity, position, mut bounds, unmanaged, resizing)) = windows
-            .iter_mut()
-            .find(|window| window.0.id() == *window_id)
+        let Some((mut window, entity, position, mut bounds, unmanaged, resizing, writing)) =
+            windows.iter_mut().find(|window| window.0.id() == window_id)
         else {
             continue;
         };
@@ -1284,6 +1309,12 @@ pub(crate) fn window_resized_update_frame(
             .as_ref()
             .is_some_and(|(strip, _)| strip.is_parked_tab(entity))
         {
+            continue;
+        }
+        if writing {
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(RecheckSize);
+            }
             continue;
         }
         let Ok(new_frame) = window.update_frame() else {
@@ -1324,7 +1355,7 @@ pub(crate) fn window_resized_update_frame(
         let diff = old_frame.min.y - new_frame.min.y;
         if diff.abs() > 0
             && let Some(above_entity) = strip.above(entity)
-            && let Ok((_, _, _, mut above_bounds, _, _)) = windows.get_mut(above_entity)
+            && let Ok((_, _, _, mut above_bounds, ..)) = windows.get_mut(above_entity)
             && above_bounds.0.y - diff > 200
         {
             above_bounds.0.y -= diff;
@@ -1371,23 +1402,27 @@ fn position_converged(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn window_moved_update_frame(
     mut messages: MessageReader<Event>,
+    mut rechecks: MessageReader<RecheckFrameEvent>,
     mut windows: MovableWindows,
-    strips: Query<(
-        &LayoutStrip,
-        Has<crate::ecs::workspace::PreviousStripPosition>,
-        Has<RepositionMarker>,
-    )>,
+    strips: StripMotion,
     mut commands: Commands,
 ) {
     let mut seen: Vec<WinID> = Vec::new();
-    for event in messages.read() {
-        let Event::WindowMoved { window_id } = event else {
-            continue;
-        };
-        if seen.contains(window_id) {
+    let window_ids = messages
+        .read()
+        .filter_map(|event| match event {
+            Event::WindowMoved { window_id } => Some(*window_id),
+            _ => None,
+        })
+        .chain(rechecks.read().filter_map(|event| match event {
+            RecheckFrameEvent::Moved(window_id) => Some(*window_id),
+            RecheckFrameEvent::Resized(_) => None,
+        }));
+    for window_id in window_ids {
+        if seen.contains(&window_id) {
             continue;
         }
-        seen.push(*window_id);
+        seen.push(window_id);
         trace!("window {window_id} moved");
 
         let Some((
@@ -1400,9 +1435,10 @@ pub(crate) fn window_moved_update_frame(
             verifying,
             parked_tab,
             suppressed,
+            writing,
         )) = windows
             .iter_mut()
-            .find(|(_, window, ..)| window.id() == *window_id)
+            .find(|(_, window, ..)| window.id() == window_id)
         else {
             continue;
         };
@@ -1420,15 +1456,21 @@ pub(crate) fn window_moved_update_frame(
         let strip_state = strips
             .iter()
             .find(|(strip, ..)| strip.contains(entity))
-            .map(|(_, strip_parked, strip_repositioning)| (strip_parked, strip_repositioning));
-        if strip_state.is_some_and(|(_, strip_repositioning)| strip_repositioning) {
+            .map(|(_, parked, repositioning, scrolling)| (parked, repositioning, scrolling));
+        if strip_state.is_some_and(|(_, repositioning, _)| repositioning) {
+            continue;
+        }
+        if writing || strip_state.is_some_and(|(.., scrolling)| scrolling) {
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(RecheckPosition);
+            }
             continue;
         }
         let Ok(new_frame) = window.update_frame() else {
             continue;
         };
 
-        let strip_parked = strip_state.is_some_and(|(parked, _)| parked);
+        let strip_parked = strip_state.is_some_and(|(parked, ..)| parked);
         // A tab marker can outlive the window's tiling; an unmanaged window
         // is nobody's to park.
         if (strip_parked || parked_tab) && unmanaged.is_none() {
@@ -1460,6 +1502,69 @@ pub(crate) fn window_moved_update_frame(
         let old_frame = IRect::from_corners(position.0, position.0 + bounds.0);
         if old_frame.min != new_frame.min {
             position.0 = new_frame.min;
+        }
+    }
+}
+
+/// Lets go of windows whose last move has landed. Runs before anything reads a
+/// frame, so one answer holds for the whole frame.
+///
+/// A window that also waits for a resize is let go right before the commits
+/// instead. Its real size is still the old one, and a system that read it any
+/// earlier would undo the resize.
+pub(super) fn settle_position_writes<F: QueryFilter + 'static>(
+    pending: Populated<(Entity, &Window), (With<PendingPositionWrite>, F)>,
+    writer: Res<PositionWriter>,
+    mut commands: Commands,
+) {
+    for (entity, window) in &pending {
+        let writing = window
+            .pid()
+            .is_ok_and(|pid| writer.is_pending(pid, window.id()));
+        if !writing && let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<PendingPositionWrite>();
+        }
+    }
+}
+
+type RecheckedFrames<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Window,
+        Has<RecheckPosition>,
+        Has<RecheckSize>,
+    ),
+    (
+        Or<(With<RecheckPosition>, With<RecheckSize>)>,
+        Without<PendingPositionWrite>,
+    ),
+>;
+
+/// Replays the moves and resizes that were reported while a window could not
+/// be read, so a change the app made itself is not lost. Waits for the layout
+/// to come to rest: one read per motion, and none while a slow app could hold
+/// up the frames of the others.
+pub(super) fn recheck_settled_frames(
+    windows: RecheckedFrames,
+    motion: LayoutMotion,
+    mut rechecks: MessageWriter<RecheckFrameEvent>,
+    mut commands: Commands,
+) {
+    if motion.layout_is_changing() {
+        return;
+    }
+    for (entity, window, moved, resized) in &windows {
+        let window_id = window.id();
+        if resized {
+            rechecks.write(RecheckFrameEvent::Resized(window_id));
+        }
+        if moved {
+            rechecks.write(RecheckFrameEvent::Moved(window_id));
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<(RecheckPosition, RecheckSize)>();
         }
     }
 }
@@ -1664,6 +1769,8 @@ pub(super) fn update_overlays(
     }
 
     let Some((window, entity)) = windows.focused() else {
+        // The last window was closed — do not leave its border on the empty desktop.
+        overlay_mgr.hide_all();
         return;
     };
     let focused_window_id = window.id();
@@ -1851,7 +1958,10 @@ type ShrinkingWindows<'w, 's> = Populated<
     'w,
     's,
     (Entity, &'static mut Window, &'static Bounds),
-    (Changed<Bounds>, Changed<Position>),
+    (
+        Or<((Changed<Bounds>, Changed<Position>), With<CommitAfterWrite>)>,
+        Without<PendingPositionWrite>,
+    ),
 >;
 
 /// Shrinks any axis getting smaller before [`commit_window_position`] moves a
@@ -1868,26 +1978,123 @@ pub(super) fn commit_window_shrink(
     drag: Res<crate::ecs::drag::WindowDrag>,
     mut shrinking_windows: ShrinkingWindows,
 ) {
-    shrinking_windows
-        .par_iter_mut()
-        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, bounds)| {
-            if drag.holds(entity) {
-                return;
-            }
-            let current = window.frame().size();
-            let pre_size = current.min(bounds.0);
-            if pre_size != current && pre_size.x > 0 && pre_size.y > 0 {
+    let mut to_shrink = Vec::new();
+    for (entity, window, bounds) in &shrinking_windows {
+        if drag.holds(entity) {
+            continue;
+        }
+        let current = window.frame().size();
+        let pre_size = current.min(bounds.0);
+        if pre_size != current && pre_size.x > 0 && pre_size.y > 0 {
+            to_shrink.push((entity, pre_size));
+        }
+    }
+    match to_shrink.as_slice() {
+        [] => {}
+        &[(entity, pre_size)] => {
+            if let Ok((_, mut window, _)) = shrinking_windows.get_mut(entity) {
                 objc2::rc::autoreleasepool(|_| window.resize(pre_size));
             }
-        });
+        }
+        _ => {
+            let targets: EntityHashMap<Size> = to_shrink.into_iter().collect();
+            shrinking_windows
+                .par_iter_mut()
+                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
+                .for_each(|(entity, mut window, _)| {
+                    if let Some(&pre_size) = targets.get(&entity) {
+                        objc2::rc::autoreleasepool(|_| window.resize(pre_size));
+                    }
+                });
+        }
+    }
 }
 
+type MovedWindows<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Window,
+        &'static Position,
+        bevy::ecs::change_detection::Ref<'static, Bounds>,
+        Has<PendingPositionWrite>,
+        Has<CommitAfterWrite>,
+        Has<ResizeMarker>,
+    ),
+    Or<(
+        Changed<Position>,
+        (With<CommitAfterWrite>, Without<PendingPositionWrite>),
+    )>,
+>;
+
+/// Hands each move to the [`PositionWriter`], so no frame waits for an app.
+///
+/// A window that is also being resized is the exception: its position and size
+/// depend on each other, and a resize animation that kept queueing positions
+/// would never get to the size. Such a window is moved here, once no earlier
+/// move of it is pending.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_position(
     drag: Res<crate::ecs::drag::WindowDrag>,
-    mut moved_windows: Populated<(Entity, &mut Window, &Position), Changed<Position>>,
+    writer: Res<PositionWriter>,
+    mut moved_windows: MovedWindows,
+    mut commands: Commands,
 ) {
+    let mut resizing = EntityHashSet::default();
+    for (entity, mut window, position, bounds, writing, deferred, has_resize_marker) in
+        &mut moved_windows
+    {
+        if drag.holds(entity) {
+            continue;
+        }
+        let frame = window.frame();
+        if frame.size() != bounds.0 {
+            if !writing {
+                resizing.insert(entity);
+            } else if !deferred && let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(CommitAfterWrite);
+            }
+            continue;
+        }
+        // `commit_window_shrink` may have already shrunk `frame.size()` down to
+        // `bounds.0` on this tick. Keep the paired move synchronous so shrink
+        // animations and deferred `CommitAfterWrite` shrinks do not re-enter
+        // `PendingPositionWrite` and stall subsequent resize steps.
+        if !writing && (deferred || has_resize_marker || bounds.is_changed()) {
+            resizing.insert(entity);
+            continue;
+        }
+        // The writer is already on its way there.
+        if writing && frame.min == position.0 {
+            continue;
+        }
+        let Ok(pid) = window.pid() else {
+            continue;
+        };
+        let Some(write) = window.queue_position(position.0) else {
+            continue;
+        };
+        let window_id = window.id();
+        writer.queue(pid, window_id, write);
+        if !writing
+            && writer.is_pending(pid, window_id)
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_insert(PendingPositionWrite);
+        }
+    }
+    if resizing.is_empty() {
+        return;
+    }
+    if resizing.len() == 1
+        && let Some(&entity) = resizing.iter().next()
+        && let Ok((_, mut window, position, ..)) = moved_windows.get_mut(entity)
+    {
+        objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+        return;
+    }
+
     // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have no
     // `CFRunLoop` of their own to drain thread-local autorelease pools.
     // Force 1 window per task: each `reposition` is an I/O-bound cross-process
@@ -1896,11 +2103,23 @@ pub(super) fn commit_window_position(
     moved_windows
         .par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, position)| {
-            if !drag.holds(entity) {
+        .for_each(|(entity, mut window, position, ..)| {
+            if resizing.contains(&entity) {
                 objc2::rc::autoreleasepool(|_| window.reposition(position.0));
             }
         });
+}
+
+/// Drops [`CommitAfterWrite`] once the commits above have acted on it.
+pub(super) fn finish_deferred_commits(
+    windows: Populated<Entity, (With<CommitAfterWrite>, Without<PendingPositionWrite>)>,
+    mut commands: Commands,
+) {
+    for entity in &windows {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<CommitAfterWrite>();
+        }
+    }
 }
 
 /// Windows awaiting post-refresh/post-slide position verification.
@@ -1914,7 +2133,11 @@ type VerifiableWindows<'w, 's> = Populated<
         &'static mut VerifyWindowPosition,
         Has<ParkedTabMarker>,
     ),
-    (Without<RepositionMarker>, Without<Unmanaged>),
+    (
+        Without<RepositionMarker>,
+        Without<PendingPositionWrite>,
+        Without<Unmanaged>,
+    ),
 >;
 
 enum VerifyOutcome {
@@ -1937,9 +2160,9 @@ pub(super) fn verify_window_position(
     let mut parked_strip_windows = EntityHashSet::default();
     for (strip, scrolling, parked) in &strips {
         if scrolling {
-            scrolling_windows.extend(strip.all_windows());
+            scrolling_windows.extend(strip.window_iter());
         } else if parked {
-            parked_strip_windows.extend(strip.all_windows());
+            parked_strip_windows.extend(strip.window_iter());
         }
     }
     let outcomes = std::sync::Mutex::new(Vec::new());
@@ -2017,21 +2240,39 @@ pub(super) fn verify_window_position(
     }
 }
 
+type ResizedBounds<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Window,
+        &'static Bounds,
+        &'static mut WidthRatio,
+        Has<PendingPositionWrite>,
+        Has<CommitAfterWrite>,
+    ),
+    Or<(
+        Changed<Bounds>,
+        (With<CommitAfterWrite>, Without<PendingPositionWrite>),
+    )>,
+>;
+
 /// Resizes windows whose `Bounds` changed, keeping each one's width as a
 /// share of the display its strip is on: a strip on the display without
 /// focus is sized for its own, and a share of the other would grow or shrink
 /// the window wherever it went next. A window in no strip falls back to the
 /// active display (or any remaining display if `ActiveDisplayMarker` is
 /// momentarily absent during a focused-display removal).
+///
+/// A resize also writes the window's position, so a window whose move is still
+/// pending is resized once that has landed.
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_size(
     drag: Res<crate::ecs::drag::WindowDrag>,
     strips: Query<(&LayoutStrip, &ChildOf)>,
     displays: Query<(&Display, Has<ActiveDisplayMarker>)>,
-    mut resized_windows: Populated<
-        (Entity, &mut Window, &Bounds, &mut WidthRatio),
-        Changed<Bounds>,
-    >,
+    mut resized_windows: ResizedBounds,
+    mut commands: Commands,
 ) {
     let fallback = displays
         .iter()
@@ -2042,31 +2283,53 @@ pub(super) fn commit_window_size(
                 .next()
                 .map(|(display, _)| display.bounds().width())
         });
-    let widths: EntityHashMap<i32> = resized_windows
-        .iter()
-        .filter_map(|(entity, ..)| {
-            let width = strips
-                .iter()
-                .find(|(strip, _)| strip.contains(entity))
-                .and_then(|(_, parent)| displays.get(parent.parent()).ok())
-                .map(|(display, _)| display.bounds().width())
-                .or(fallback)?;
-            Some((entity, width))
-        })
-        .collect();
+    let mut to_resize = EntityHashSet::default();
+    for (entity, window, bounds, mut width_ratio, writing, deferred) in &mut resized_windows {
+        if drag.holds(entity) {
+            continue;
+        }
+        let width = strips
+            .iter()
+            .find(|(strip, _)| strip.contains(entity))
+            .and_then(|(_, parent)| displays.get(parent.parent()).ok())
+            .map(|(display, _)| display.bounds().width())
+            .or(fallback);
+        if let Some(width) = width
+            && width > 0
+        {
+            let next_ratio = f64::from(bounds.0.x) / f64::from(width);
+            if (next_ratio - width_ratio.0).abs() > f64::EPSILON {
+                width_ratio.0 = next_ratio;
+            }
+        }
+        if window.frame().size() == bounds.0 {
+            continue;
+        }
+        if writing {
+            if !deferred && let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(CommitAfterWrite);
+            }
+        } else {
+            to_resize.insert(entity);
+        }
+    }
+    if to_resize.is_empty() {
+        return;
+    }
+    if to_resize.len() == 1
+        && let Some(&entity) = to_resize.iter().next()
+        && let Ok((_, mut window, size, ..)) = resized_windows.get_mut(entity)
+    {
+        objc2::rc::autoreleasepool(|_| window.resize(size.0));
+        return;
+    }
     resized_windows
         .par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, size, mut width_ratio)| {
-            if drag.holds(entity) {
-                return;
+        .for_each(|(entity, mut window, size, ..)| {
+            if to_resize.contains(&entity) {
+                objc2::rc::autoreleasepool(|_| window.resize(size.0));
             }
-            if let Some(&width) = widths.get(&entity)
-                && width > 0
-            {
-                width_ratio.0 = f64::from(size.0.x) / f64::from(width);
-            }
-            objc2::rc::autoreleasepool(|_| window.resize(size.0));
         });
 }
 
@@ -2079,6 +2342,17 @@ pub(super) fn restore_enhanced_ui() {
     crate::manager::restore_deferred_enhanced_ui(false);
 }
 
+/// How long exit waits for moves already being written. One write makes up to
+/// three accessibility calls, and each gives up after 250 ms. Apps are waited
+/// for at the same time, so this is the most they can add together.
+const EXIT_WRITE_WAIT: Duration = Duration::from_secs(1);
+
+/// Stops the position writer ahead of [`cleanup_on_exit`], so no earlier move
+/// lands on top of the frames that restores.
+pub(super) fn stop_position_writes(writer: Res<PositionWriter>) {
+    writer.close(EXIT_WRITE_WAIT);
+}
+
 /// Restores user-visible window state before Paneru shuts down: clears any
 /// brightness dim, removes the dim/border overlay window, and centers every
 /// tiled window on its own display: the one whose strip holds it, else the
@@ -2088,7 +2362,12 @@ pub(super) fn restore_enhanced_ui() {
 /// minimized windows stay where they are.
 pub(crate) fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
-    mut all_windows: Query<(Entity, &mut Window, Option<&Unmanaged>)>,
+    mut all_windows: Query<(
+        Entity,
+        &mut Window,
+        Option<&Unmanaged>,
+        Has<FloatsWhenRestored>,
+    )>,
     strips: Query<(&LayoutStrip, &ChildOf)>,
     displays: Query<&Display>,
     window_manager: Res<WindowManager>,
@@ -2098,7 +2377,7 @@ pub(crate) fn cleanup_on_exit(
     for _ in exit_events.read() {
         let ids = all_windows
             .iter()
-            .map(|(_, w, _)| w.id())
+            .map(|(_, w, ..)| w.id())
             .collect::<Vec<_>>();
         info!("exit cleanup: restoring {} window(s)", ids.len());
         window_manager.dim_windows(&ids, 0.0);
@@ -2116,8 +2395,10 @@ pub(crate) fn cleanup_on_exit(
             return;
         }
 
-        for (entity, mut window, unmanaged) in &mut all_windows {
-            if matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized)) {
+        for (entity, mut window, unmanaged, floats_when_restored) in &mut all_windows {
+            if matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized))
+                || floats_when_restored
+            {
                 continue;
             }
             let frame = window.frame();
@@ -2177,11 +2458,6 @@ pub(crate) fn update_flash_messages(
     let Some(mut flash_manager) = flash_mgr else {
         return;
     };
-
-    if messages.is_empty() {
-        flash_manager.remove();
-        return;
-    }
 
     let (display, _) = *active_display;
     let bounds = display.bounds();
@@ -2485,9 +2761,22 @@ pub(crate) fn regroup_stray_native_tabs(
     }
 }
 
+type TabCandidateWindows<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Window,
+        &'static Position,
+        &'static Bounds,
+        &'static ChildOf,
+        Has<FocusedMarker>,
+    ),
+>;
+
 pub(crate) fn detect_tabbed_windows(
     created: Populated<(Entity, &Position, &Bounds, &ChildOf), Added<Window>>,
-    windows: Query<(Entity, &Window, &Position, &Bounds, &ChildOf), With<Window>>,
+    windows: TabCandidateWindows,
     apps: Query<(Entity, &Application)>,
     mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     window_manager: Res<WindowManager>,
@@ -2502,6 +2791,8 @@ pub(crate) fn detect_tabbed_windows(
         return;
     };
 
+    let mut on_screen_cache: Option<Vec<WinID>> = None;
+    let mut ax_ids_cache: EntityHashMap<Vec<WinID>> = EntityHashMap::default();
     for (entity, Position(position), Bounds(bounds), child) in created {
         let Ok((app_entity, app)) = apps.get(child.parent()) else {
             continue;
@@ -2512,7 +2803,7 @@ pub(crate) fn detect_tabbed_windows(
         let mut same_size = workspace_entities
             .iter()
             .filter_map(|e| windows.get(*e).ok())
-            .filter(|(leader, _, _, Bounds(leader_bounds), child)| {
+            .filter(|(leader, _, _, Bounds(leader_bounds), child, _)| {
                 *leader != entity
                     && child.parent() == app_entity
                     && leader_bounds.chebyshev_distance(*bounds) <= 1
@@ -2522,51 +2813,69 @@ pub(crate) fn detect_tabbed_windows(
             continue;
         }
 
-        let on_screen = window_manager.windows_on_screen().unwrap_or_default();
-        let ax_window_ids = app.ax_window_ids();
+        let on_screen = on_screen_cache
+            .get_or_insert_with(|| window_manager.windows_on_screen().unwrap_or_default());
+        let ax_window_ids = ax_ids_cache
+            .entry(app_entity)
+            .or_insert_with(|| app.ax_window_ids());
         // A leader the app has stopped showing is the tab this one replaced.
-        let hidden_leader = |leader_id| !app_shows_window(&ax_window_ids, &on_screen, leader_id);
+        let hidden_leader = |leader_id| !app_shows_window(ax_window_ids, on_screen, leader_id);
 
         // Now check whether any of these found windows have the same position?
         let tabbed = same_size
             .iter()
-            .find_map(|(leader, window, Position(leader_position), _, _)| {
-                // If the window has a positional match, it's tabbed! The hidden
-                // test belongs here rather than after the search: a group the
-                // app is already showing one member of would otherwise be
-                // picked and then rejected, hiding the sibling that matches.
-                (leader_position.chebyshev_distance(*position) <= 1 && hidden_leader(window.id()))
-                    .then_some((*leader, window.id()))
-            })
+            .find_map(
+                |(leader, window, Position(leader_position), _, _, leader_focused)| {
+                    // If the window has a positional match, it's tabbed! The hidden
+                    // test belongs here rather than after the search: a group the
+                    // app is already showing one member of would otherwise be
+                    // picked and then rejected, hiding the sibling that matches.
+                    (leader_position.chebyshev_distance(*position) <= 1
+                        && hidden_leader(window.id()))
+                    .then_some((*leader, window.id(), *leader_focused))
+                },
+            )
             .or_else(|| {
                 // Otherwise if no windows were found by position, sort all the windows by distance
                 // and then pick the one which is currently offscreen.
                 // This heuristic relaxes the position matching, because the window is bumped into view.
-                same_size.sort_by_key(|(_, _, Position(candidate_position), _, _)| {
+                same_size.sort_by_key(|(_, _, Position(candidate_position), _, _, _)| {
                     position.x.abs_diff(candidate_position.x)
                 });
                 same_size.into_iter().find_map(
-                    |(leader, window, Position(leader_position), Bounds(leader_bounds), _)| {
+                    |(
+                        leader,
+                        window,
+                        Position(leader_position),
+                        Bounds(leader_bounds),
+                        _,
+                        leader_focused,
+                    )| {
                         let offscreen = !display_bounds.contains(*leader_position)
                             || !display_bounds.contains(*leader_position + leader_bounds);
-                        offscreen.then_some((leader, window.id()))
+                        offscreen.then_some((leader, window.id(), leader_focused))
                     },
                 )
             });
 
-        if let Some((leader, leader_id)) = tabbed
+        if let Some((leader, leader_id, leader_focused)) = tabbed
             && hidden_leader(leader_id)
             && let Some((mut strip, _)) =
                 workspaces.iter_mut().find(|strip| strip.0.contains(leader))
-            && strip.contains(leader)
         {
             debug!("Tabbed window detected: adding {entity} to leader {leader}");
             if strip
                 .convert_to_tabs(leader, entity)
                 .inspect_err(|err| error!("Failed to convert to tabs: {err}"))
                 .is_ok()
+                && (leader_focused || app.is_frontmost())
+                && let Ok(mut entity_commands) = commands.get_entity(entity)
             {
-                commands.focus_entity(entity, false);
+                // The app already switched its native tab group from `leader`
+                // to `entity`. Mirror the focus in ECS without sending a raw
+                // SkyLight deactivate to the hidden sibling tab, which leaves
+                // native-tabbed apps like Ghostty thinking the tab lost focus.
+                entity_commands.try_insert(FocusedMarker);
             }
         }
     }

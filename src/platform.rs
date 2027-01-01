@@ -195,36 +195,43 @@ impl EventLoopWaker {
         let Some(app) = self.app.get() else {
             return;
         };
-        if self.pending.swap(true, Ordering::AcqRel) {
+        if self.pending.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
-            NSEventType::ApplicationDefined,
-            NSPoint::ZERO,
-            NSEventModifierFlags::empty(),
-            0.0,
-            0,
-            None,
-            WAKE_EVENT_SUBTYPE,
-            0,
-            0,
-        ) else {
-            // Nothing else will clear the flag, so drop it here or the pump is
-            // never woken again.
-            self.pending.store(false, Ordering::Release);
-            error!("unable to create wake-up event");
-            return;
-        };
-        // SAFETY: `postEvent:atStart:` is callable from any thread.
-        let app = unsafe { app.as_ref() };
-        // Appended, not pushed to the front, so it can't reorder real input.
-        app.postEvent_atStart(&event, false);
+        autoreleasepool(|_| {
+            let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::ApplicationDefined,
+                NSPoint::ZERO,
+                NSEventModifierFlags::empty(),
+                0.0,
+                0,
+                None,
+                WAKE_EVENT_SUBTYPE,
+                0,
+                0,
+            ) else {
+                // Nothing else will clear the flag, so drop it here or the pump is
+                // never woken again.
+                self.pending.store(false, Ordering::SeqCst);
+                error!("unable to create wake-up event");
+                return;
+            };
+            // SAFETY: `postEvent:atStart:` is callable from any thread.
+            let app = unsafe { app.as_ref() };
+            // Appended, not pushed to the front, so it can't reorder real input.
+            app.postEvent_atStart(&event, false);
+        });
     }
 
-    /// Re-arms the waker. Must be called before the pump waits, not after:
-    /// clearing afterward could erase a wake-up that arrived in between.
+    /// Re-arms the waker right after draining Cocoa's event queue and before
+    /// reading `incoming_events` or worker completion state.
+    ///
+    /// With `SeqCst` ordering on `pending`, any producer that finished before
+    /// `rearm()` is visible to this frame's drain/settle pass, and any producer
+    /// that runs after `rearm()` observes `false` and posts a fresh wake event
+    /// for the next wait.
     fn rearm(&self) {
-        self.pending.store(false, Ordering::Release);
+        self.pending.store(false, Ordering::SeqCst);
     }
 
     /// True for the synthetic event [`Self::wake`] posts.
@@ -420,9 +427,6 @@ impl PlatformCallbacks {
         timeout: f64,
         display_id: Option<CGDirectDisplayID>,
     ) -> bool {
-        // Re-armed before the wait, not after it — see [`EventLoopWaker::rearm`].
-        self.events.waker().rearm();
-
         autoreleasepool(|_| {
             // Falls through to the ramped timeout below when there is no frame
             // in flight, on macOS 13, or when the link could not be created.
@@ -474,6 +478,11 @@ impl PlatformCallbacks {
                 dispatched = true;
             }
 
+            // Re-arm after draining Cocoa's queue and before `pump_events`
+            // drains `incoming_events` / runs the ECS frame, so wake-ups
+            // arriving during frame processing always post a new event.
+            self.events.waker().rearm();
+
             // `updateWindows` walks every window sending `update`; skip it on an
             // idle pass that dequeued nothing.
             if dispatched {
@@ -485,20 +494,20 @@ impl PlatformCallbacks {
 }
 
 impl Modifiers {
+    const GROUPS: [Modifiers; 5] = [
+        Modifiers::ALT,
+        Modifiers::SHIFT,
+        Modifiers::CMD,
+        Modifiers::CTRL,
+        Modifiers::FN,
+    ];
+
     /// Returns true if `event` satisfies this binding's modifier requirements.
-    /// For each modifier group (alt, shift, cmd, ctrl):
+    /// For each modifier group (alt, shift, cmd, ctrl, fn):
     ///   - If the binding requires the group, the event must have at least one matching side bit.
     ///   - If the binding does NOT require the group, the event must not have any bits from that group.
     pub fn matches(self, event: Modifiers) -> bool {
-        const GROUPS: [Modifiers; 5] = [
-            Modifiers::ALT,
-            Modifiers::SHIFT,
-            Modifiers::CMD,
-            Modifiers::CTRL,
-            Modifiers::FN,
-        ];
-
-        for group in GROUPS {
+        for group in Self::GROUPS {
             let bind_group = self & group;
             let event_group = event & group;
 
@@ -527,19 +536,11 @@ impl Modifiers {
     /// masks (`alt`, `cmd`, ...) accept either side. An empty `self` never matches.
     #[must_use]
     pub fn is_held_in(self, event: Modifiers) -> bool {
-        const GROUPS: [Modifiers; 5] = [
-            Modifiers::ALT,
-            Modifiers::SHIFT,
-            Modifiers::CMD,
-            Modifiers::CTRL,
-            Modifiers::FN,
-        ];
-
         if self.is_empty() {
             return false;
         }
 
-        for group in GROUPS {
+        for group in Self::GROUPS {
             let required = self & group;
             if !required.is_empty() && (required & event).is_empty() {
                 return false;

@@ -10,6 +10,7 @@ use stdext::prelude::RwLockExt;
 use crate::errors::Error;
 use crate::events::{DestroySource, Event};
 use crate::manager::app::MockApplicationApi;
+use crate::manager::position_writer::{PositionWrite, WriteOutcome};
 use crate::manager::{
     Application, Display, MockProcessApi, MockWindowApi, MockWindowManagerApi, Origin, Size,
     Window, WindowPadding, origin_from, origin_to,
@@ -58,7 +59,6 @@ pub(crate) struct MockWindowData {
     /// The last horizontal and vertical padding the engine set, which the
     /// mock does not apply to its frames.
     pub(crate) padding_set: (Option<i32>, Option<i32>),
-    pub(crate) child_role: bool,
     /// The narrowest width the app accepts, like an `NSWindow.minSize`.
     pub(crate) min_width: i32,
     /// The widest width the app accepts, or no limit when zero.
@@ -103,7 +103,6 @@ impl Default for MockWindowData {
             horizontal_padding: 0,
             vertical_padding: 0,
             padding_set: (None, None),
-            child_role: false,
             min_width: 0,
             max_width: 0,
             clamp_height_to_display: false,
@@ -140,6 +139,14 @@ pub(crate) enum MockWmBridgeMode {
     RejectMutationsOnly,
 }
 
+/// Chronological trace entry of OS focus calls made on mocked windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MockFocusOp {
+    Deactivate(WinID),
+    FocusWithoutRaise { id: WinID, activate: bool },
+    FocusWithRaise(WinID),
+}
+
 /// The internal state of our "Virtual macOS".
 pub(super) struct MockStateInner {
     pub(super) apps: HashMap<Pid, MockAppData>,
@@ -150,6 +157,7 @@ pub(super) struct MockStateInner {
     pub(super) associated_windows: HashMap<WinID, Vec<WinID>>,
     pub(super) active_display_id: u32,
     pub(super) cursor_position: Origin,
+    pub(super) current_modifiers: Modifiers,
     pub(super) event_queue: VecDeque<Event>,
     /// Windows that are gone but which the app's AX window list still reports,
     /// modelling the lag real apps show right after a window closes.
@@ -161,9 +169,9 @@ pub(super) struct MockStateInner {
     /// Windows raised without focus, in order, so a test can check what ends
     /// up in front of what.
     pub(super) raised: Vec<WinID>,
-    /// `(target, currently_focused)` pairs passed to `focus_without_raise`,
-    /// in order.
-    pub(super) focused_without_raise: Vec<(WinID, WinID)>,
+    /// Chronological trace of OS focus calls (`deactivate_window`,
+    /// `focus_without_raise`, `focus_with_raise`).
+    pub(super) focus_ops: Vec<MockFocusOp>,
     /// Chronological `(window_id, op, resulting_frame)` trace of OS `resize`
     /// and `reposition` calls.
     pub(super) geometry_ops: Vec<(WinID, &'static str, IRect)>,
@@ -200,12 +208,13 @@ impl MockState {
                 associated_windows: HashMap::new(),
                 active_display_id: 0,
                 cursor_position: Origin::ZERO,
+                current_modifiers: Modifiers::empty(),
                 event_queue: VecDeque::new(),
                 stale_window_ids: HashMap::new(),
                 unordered_windows: HashSet::new(),
                 background_tabs: HashSet::new(),
                 raised: Vec::new(),
-                focused_without_raise: Vec::new(),
+                focus_ops: Vec::new(),
                 geometry_ops: Vec::new(),
                 app_reads: HashMap::new(),
                 app_probes: HashMap::new(),
@@ -226,10 +235,9 @@ impl MockState {
         std::mem::take(&mut self.inner.force_write().raised)
     }
 
-    /// `(target, currently_focused)` pairs passed to `focus_without_raise`
-    /// since this was last called, in order.
-    pub fn take_focused_without_raise(&self) -> Vec<(WinID, WinID)> {
-        std::mem::take(&mut self.inner.force_write().focused_without_raise)
+    /// Chronological trace of OS focus calls since this was last called.
+    pub fn take_focus_ops(&self) -> Vec<MockFocusOp> {
+        std::mem::take(&mut self.inner.force_write().focus_ops)
     }
 
     /// Chronological `(window_id, op, resulting_frame)` trace of OS `resize`
@@ -602,6 +610,29 @@ impl MockState {
         self.inner.force_read().cursor_position
     }
 
+    /// The app applies a position write.
+    fn move_window(&self, id: WinID, origin: Origin) {
+        let mut inner = self.inner.force_write();
+        if let Some(w) = inner.windows.get_mut(&id) {
+            if w.cached_origin == Some(origin) {
+                return;
+            }
+            w.reposition_calls += 1;
+            if w.drops_moves > 0 {
+                w.drops_moves -= 1;
+                return;
+            }
+            let size = w.frame.size();
+            w.frame.min = origin;
+            w.frame.max = origin + size;
+            if w.cached_origin.is_some() {
+                w.cached_origin = Some(origin);
+            }
+            let frame = w.frame;
+            inner.geometry_ops.push((id, "reposition", frame));
+        }
+    }
+
     // --- Mock Factory Methods ---
 
     #[allow(clippy::too_many_lines)]
@@ -673,31 +704,25 @@ impl MockState {
             }
         });
 
-        let s_move = self.clone();
-        mw.expect_reposition().returning(move |origin| {
-            let mut inner = s_move.inner.force_write();
-            if let Some(w) = inner.windows.get_mut(&id) {
-                if w.cached_origin == Some(origin) {
-                    return;
-                }
-                w.reposition_calls += 1;
-                if w.drops_moves > 0 {
-                    w.drops_moves -= 1;
-                    return;
-                }
-                let size = w.frame.size();
-                w.frame.min = origin;
-                w.frame.max = origin + size;
-                if w.cached_origin.is_some() {
-                    w.cached_origin = Some(origin);
-                }
-                let frame = w.frame;
-                inner.geometry_ops.push((id, "reposition", frame));
-            }
+        let s = self.clone();
+        mw.expect_reposition()
+            .returning(move |origin| s.move_window(id, origin));
+
+        let s = self.clone();
+        mw.expect_queue_position().returning(move |origin| {
+            let s = s.clone();
+            Some(PositionWrite::new(move || {
+                s.move_window(id, origin);
+                WriteOutcome::Answered
+            }))
         });
 
         let s = self.clone();
         mw.expect_focus_with_raise().returning(move |_psn| {
+            s.inner
+                .force_write()
+                .focus_ops
+                .push(MockFocusOp::FocusWithRaise(id));
             s.focus_window(id);
         });
 
@@ -795,15 +820,6 @@ impl MockState {
         });
 
         let s = self.clone();
-        mw.expect_child_role().returning(move || {
-            Ok(s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .is_some_and(|w| w.child_role))
-        });
-
-        let s = self.clone();
         mw.expect_horizontal_padding().returning(move || {
             s.inner
                 .force_read()
@@ -864,12 +880,20 @@ impl MockState {
         // window, which made `window_focused_trigger` discard events for the
         // window that had actually been focused.
         let s = self.clone();
+        mw.expect_deactivate_window().returning(move |_psn| {
+            s.inner
+                .force_write()
+                .focus_ops
+                .push(MockFocusOp::Deactivate(id));
+        });
+
+        let s = self.clone();
         mw.expect_focus_without_raise()
-            .returning(move |_psn, focused, _focused_psn| {
+            .returning(move |_psn, activate| {
                 s.inner
                     .force_write()
-                    .focused_without_raise
-                    .push((id, focused.id()));
+                    .focus_ops
+                    .push(MockFocusOp::FocusWithoutRaise { id, activate });
                 s.set_focused_window(id);
             });
         let s = self.clone();
@@ -1167,7 +1191,10 @@ impl MockState {
         wm.expect_cursor_position()
             .returning(move || Some(origin_to(s.inner.force_read().cursor_position)));
 
-        wm.expect_get_associated_windows().return_const(vec![]);
+        let s = self.clone();
+        wm.expect_current_modifiers()
+            .returning(move || s.inner.force_read().current_modifiers);
+
         wm.expect_dim_windows().return_const(());
 
         let s = self.clone();

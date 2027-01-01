@@ -6,7 +6,7 @@ use objc2_core_foundation::CGPoint;
 
 use crate::commands::{Command, Direction, MoveFocus, Operation};
 use crate::config::{Config, MainOptions, WindowParams, parse_command};
-use crate::ecs::display::FloatingLayer;
+use crate::ecs::focus::FocusHistory;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, ManualStripOffset,
     NativeFullscreenMarker, Position, Unmanaged, layout::LayoutStrip,
@@ -2327,28 +2327,378 @@ fn focus_without_raise_receives_previously_focused_window() {
         .with_windows(3)
         .on_iteration(1, |world, state| {
             assert_focused!(world, 0);
-            let _ = state.take_focused_without_raise();
+            let _ = state.take_focus_ops();
         })
         .on_iteration(2, |world, state| {
             assert_focused!(world, 1);
             assert_eq!(
-                state.take_focused_without_raise(),
-                vec![(1, 0)],
-                "focus_without_raise must receive the previously focused window, not self"
+                state.take_focus_ops(),
+                vec![
+                    MockFocusOp::Deactivate(0),
+                    MockFocusOp::FocusWithoutRaise {
+                        id: 1,
+                        activate: true,
+                    },
+                ],
+                "same-app focus_without_raise must deactivate previously focused window 0 before activating window 1"
             );
         })
         .run(commands);
 }
 
 #[test]
+fn same_app_focus_without_raise_delays_activation_and_clamps_pump_timeout() {
+    use crate::ecs::focus::PendingSameAppFocus;
+    use crate::ecs::params::FrameActivity;
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.advance(Duration::from_millis(200));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::West)),
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 0);
+    let _ = harness.mock_state.take_focus_ops();
+
+    // Use a 10 ms frame step so we can observe the mid-delay state (< 20 ms)
+    // and completion (>= 20 ms) without real wall-clock sleeps.
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            10,
+        )));
+
+    // FFM hover onto window 1 (same app): deactivate happens immediately,
+    // activation is deferred in ECS state.
+    harness.world().write_message(Event::MouseMoved {
+        point: CGPoint { x: 500.0, y: 400.0 },
+        modifiers: Modifiers::empty(),
+    });
+    harness.app.update();
+
+    assert_focused!(harness.world(), 1);
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::Deactivate(0)],
+        "only Deactivate(0) should be sent on the initial frame"
+    );
+    assert!(harness.world().contains_resource::<PendingSameAppFocus>());
+    let timeout = harness
+        .world()
+        .run_system_once(|activity: FrameActivity| activity.pending_focus_timeout_ms())
+        .unwrap();
+    assert_eq!(timeout, Some(20));
+
+    // After 10 ms (< 20 ms): still waiting, remaining clamp is 10 ms.
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+    let timeout = harness
+        .world()
+        .run_system_once(|activity: FrameActivity| activity.pending_focus_timeout_ms())
+        .unwrap();
+    assert_eq!(timeout, Some(10));
+
+    // After 20 ms: activation fires and PendingSameAppFocus is cleared.
+    harness.app.update();
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithoutRaise {
+            id: 1,
+            activate: true,
+        }]
+    );
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    let timeout = harness
+        .world()
+        .run_system_once(|activity: FrameActivity| activity.pending_focus_timeout_ms())
+        .unwrap();
+    assert_eq!(timeout, None);
+}
+
+#[test]
+fn rapid_same_app_focus_replaces_pending_without_duplicate_deactivate() {
+    use crate::ecs::SpawnCommandsExt;
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.advance(Duration::from_millis(200));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::West)),
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 0);
+    let entity_2 = harness
+        .world()
+        .query::<(Entity, &Window)>()
+        .iter(harness.world())
+        .find_map(|(entity, window)| (window.id() == 2).then_some(entity))
+        .expect("window 2 exists");
+    let _ = harness.mock_state.take_focus_ops();
+
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            10,
+        )));
+
+    // Non-raising focus onto window 1 at t = 0 -> sends Deactivate(0).
+    harness.world().write_message(Event::MouseMoved {
+        point: CGPoint { x: 500.0, y: 400.0 },
+        modifiers: Modifiers::empty(),
+    });
+    harness.app.update();
+    assert_focused!(harness.world(), 1);
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::Deactivate(0)]
+    );
+
+    // 10 ms later (before window 1 activated), another non-raising focus
+    // targets window 2 of the same app (e.g. workspace switch or layer toggle)
+    // -> must redirect the pending activation without posting Deactivate(1).
+    harness.world().commands().focus_entity(entity_2, false);
+    harness.app.update();
+    assert_focused!(harness.world(), 2);
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![],
+        "switching again within the delay must not post a deactivate for the unactivated window"
+    );
+
+    // At t = 20 ms: only window 2 is activated.
+    harness.app.update();
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithoutRaise {
+            id: 2,
+            activate: true,
+        }]
+    );
+}
+
+#[test]
+fn external_and_newer_events_cancel_pending_same_app_focus() {
+    use crate::ecs::focus::PendingSameAppFocus;
+    use crate::events::{DestroySource, Event, MouseButton};
+    use crate::platform::{Modifiers, ProcessSerialNumber};
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let setup_pending = || {
+        let mut harness = TestHarness::new().with_windows(3);
+        harness.advance(Duration::from_millis(200));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Focus(Direction::West)),
+        });
+        harness.advance(Duration::from_millis(200));
+        assert_focused!(harness.world(), 0);
+        let _ = harness.mock_state.take_focus_ops();
+        harness
+            .app
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                10,
+            )));
+        harness.world().write_message(Event::MouseMoved {
+            point: CGPoint { x: 500.0, y: 400.0 },
+            modifiers: Modifiers::empty(),
+        });
+        harness.app.update();
+        assert_eq!(
+            harness.mock_state.take_focus_ops(),
+            vec![MockFocusOp::Deactivate(0)]
+        );
+        assert!(harness.world().contains_resource::<PendingSameAppFocus>());
+        harness
+    };
+
+    // 1. User click cancels pending activation.
+    let mut harness = setup_pending();
+    harness.world().write_message(Event::MouseDown {
+        point: CGPoint { x: 100.0, y: 400.0 },
+        button: MouseButton::Left,
+        modifiers: Modifiers::empty(),
+    });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+
+    // 2. Cmd-Tab to another app cancels pending activation.
+    let mut harness = setup_pending();
+    harness
+        .world()
+        .write_message(Event::ApplicationFrontSwitched {
+            psn: ProcessSerialNumber { high: 0, low: 99 },
+        });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+
+    // 3. Newer Paneru focus_with_raise cancels pending activation.
+    let mut harness = setup_pending();
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::East)),
+    });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithRaise(2)]
+    );
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+
+    // 4. Destroying the pending target cancels pending activation.
+    let mut harness = setup_pending();
+    harness.world().write_message(Event::WindowDestroyed {
+        window_id: 1,
+        source: DestroySource::Accessibility,
+    });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    harness.app.update();
+    assert!(
+        !harness
+            .mock_state
+            .take_focus_ops()
+            .contains(&MockFocusOp::FocusWithoutRaise {
+                id: 1,
+                activate: true,
+            })
+    );
+}
+
+#[test]
+fn window_focused_for_pending_target_preserves_activation_while_other_window_cancels() {
+    use crate::ecs::focus::PendingSameAppFocus;
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let setup_pending = || {
+        let mut harness = TestHarness::new().with_windows(3);
+        harness.advance(Duration::from_millis(200));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Focus(Direction::West)),
+        });
+        harness.advance(Duration::from_millis(200));
+        assert_focused!(harness.world(), 0);
+        let _ = harness.mock_state.take_focus_ops();
+        harness
+            .app
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                10,
+            )));
+        harness.world().write_message(Event::MouseMoved {
+            point: CGPoint { x: 500.0, y: 400.0 },
+            modifiers: Modifiers::empty(),
+        });
+        harness.app.update();
+        assert_eq!(
+            harness.mock_state.take_focus_ops(),
+            vec![MockFocusOp::Deactivate(0)]
+        );
+        assert!(harness.world().contains_resource::<PendingSameAppFocus>());
+        harness
+    };
+
+    // WindowFocused for the pending target itself must NOT cancel the matching
+    // activate (otherwise Deactivate(0) is left unpaired).
+    let mut harness = setup_pending();
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 1 });
+    harness.app.update();
+    assert!(harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithoutRaise {
+            id: 1,
+            activate: true,
+        }]
+    );
+
+    // WindowFocused for a third window of the same app (e.g. Cmd-`) DOES
+    // cancel the pending activation for window 1.
+    let mut harness = setup_pending();
+    harness.mock_state.set_focused_window(2);
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 2 });
+    harness.app.update();
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    harness.app.update();
+    harness.app.update();
+    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+}
+
+#[test]
+fn cross_app_focus_without_raise_activates_immediately() {
+    use crate::ecs::focus::PendingSameAppFocus;
+    use crate::events::Event;
+    use crate::platform::Modifiers;
+    use bevy::time::TimeUpdateStrategy;
+    use objc2_core_foundation::CGPoint;
+
+    let mut harness = TestHarness::new()
+        .with_windows(1)
+        .with_app(2, "com.test.other", "Other", |_| {})
+        .with_window(10, |w| {
+            w.pid = 2;
+        });
+    harness.advance(Duration::from_millis(200));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::West)),
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 0);
+    let _ = harness.mock_state.take_focus_ops();
+
+    harness
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            10,
+        )));
+
+    // FFM hover onto window 10 (different app): activates synchronously with no delay.
+    harness.world().write_message(Event::MouseMoved {
+        point: CGPoint { x: 500.0, y: 400.0 },
+        modifiers: Modifiers::empty(),
+    });
+    harness.app.update();
+
+    assert_focused!(harness.world(), 10);
+    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
+    assert_eq!(
+        harness.mock_state.take_focus_ops(),
+        vec![MockFocusOp::FocusWithoutRaise {
+            id: 10,
+            activate: false,
+        }]
+    );
+}
+
+#[test]
 fn toggle_floating_layer_flips_state() {
-    fn current_layer(world: &mut World) -> FloatingLayer {
-        let mut query = world.query::<&FloatingLayer>();
-        *query
-            .query(world)
-            .iter()
-            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
-            .expect("active workspace has FloatingLayer")
+    fn layer_front(world: &World) -> bool {
+        world
+            .resource::<FocusHistory>()
+            .floating_front(TEST_WORKSPACE_ID)
     }
 
     let commands = vec![
@@ -2367,27 +2717,23 @@ fn toggle_floating_layer_flips_state() {
         .with_config(Config::default())
         .with_windows(3)
         .on_iteration(0, |world, _state| {
-            assert!(current_layer(world).front, "floats start in front");
+            assert!(layer_front(world), "floats start in front");
         })
         .on_iteration(1, |world, _state| {
-            assert!(!current_layer(world).front);
+            assert!(!layer_front(world));
         })
         .on_iteration(2, |world, _state| {
-            assert!(current_layer(world).front);
+            assert!(layer_front(world));
         })
         .run(commands);
 }
 
 #[test]
 fn toggle_floating_layer_focuses_and_raises_target_tier() {
-    fn layer_front(world: &mut World) -> bool {
-        let mut query = world.query::<&FloatingLayer>();
-        query
-            .query(world)
-            .iter()
-            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
-            .expect("active workspace has FloatingLayer")
-            .front
+    fn layer_front(world: &World) -> bool {
+        world
+            .resource::<FocusHistory>()
+            .floating_front(TEST_WORKSPACE_ID)
     }
 
     let config = Config::try_from(
@@ -2495,14 +2841,10 @@ fn ffm_hover_vs_click_on_buried_float_layer_state() {
     use crate::platform::Modifiers;
     use objc2_core_foundation::CGPoint;
 
-    fn layer_front(world: &mut World) -> bool {
-        let mut query = world.query::<&FloatingLayer>();
-        query
-            .query(world)
-            .iter()
-            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
-            .expect("active workspace has FloatingLayer")
-            .front
+    fn layer_front(world: &World) -> bool {
+        world
+            .resource::<FocusHistory>()
+            .floating_front(TEST_WORKSPACE_ID)
     }
 
     let config = Config::try_from(
@@ -2596,14 +2938,10 @@ floating = true
 
 #[test]
 fn raise_floating_and_focus_unmanaged_promote_buried_floating_layer() {
-    fn layer_front(world: &mut World) -> bool {
-        let mut query = world.query::<&FloatingLayer>();
-        query
-            .query(world)
-            .iter()
-            .find(|layer| layer.workspace_id == TEST_WORKSPACE_ID)
-            .expect("active workspace has FloatingLayer")
-            .front
+    fn layer_front(world: &World) -> bool {
+        world
+            .resource::<FocusHistory>()
+            .floating_front(TEST_WORKSPACE_ID)
     }
 
     let config = Config::try_from(
@@ -7524,7 +7862,7 @@ fn modifier_scroll_and_swipe_move_strip_in_the_same_direction() {
             let config: Config = (
                 MainOptions {
                     swipe_gesture_fingers: Some(3),
-                    swipe_gesture_direction: Some(direction.clone()),
+                    swipe_gesture_direction: Some(direction),
                     continuous_swipe: Some(true),
                     auto_center: Some(false),
                     ..Default::default()
@@ -7585,4 +7923,143 @@ fn modifier_scroll_and_swipe_move_strip_in_the_same_direction() {
             "direction={direction:?}: swipe moved by {swipe_dx}px while scroll moved by {scroll_dx}px"
         );
     }
+}
+
+#[test]
+fn virtual_move_follow_returns_full_width_neighbour_into_view() {
+    let config: Config = (
+        MainOptions {
+            auto_center: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::FullWidth),
+        }, // 1: A (window 0) becomes full width
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        }, // 2: focus B (window 1), scrolling A off the left edge
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        }, // 3: move B to virtual workspace 1 and follow
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(0)),
+        }, // 4: return to virtual workspace 0
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(2)
+        .on_iteration(2, |world, _state| {
+            assert_focused!(world, 1);
+            assert!(
+                window_x(world, 0) < 0,
+                "setup: focusing B should scroll full-width A off the left edge, got {}",
+                window_x(world, 0)
+            );
+        })
+        .on_iteration(4, |world, _state| {
+            assert_focused!(world, 0);
+            assert_eq!(
+                window_x(world, 0),
+                0,
+                "returning after moving B away must bring full-width A back into view"
+            );
+        })
+        .run(commands);
+}
+
+#[test]
+fn virtual_move_follow_centers_narrow_neighbour_and_clamps_right_edge_void() {
+    // 1. auto_center = true: returning to a narrow remaining neighbour centers it,
+    // matching MoveFocus::Stay and window close.
+    let centered_config: Config = (
+        MainOptions {
+            auto_center: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let centered_commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        }, // 1: center window 1 (400px -> x=312, pushing window 0 to x=-88)
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        }, // 2: move window 1 to VW 1
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(0)),
+        }, // 3: return to VW 0
+    ];
+    TestHarness::new()
+        .with_config(centered_config)
+        .with_windows(2)
+        .on_iteration(1, |world, _state| {
+            assert_focused!(world, 1);
+            assert!(window_x(world, 0) < 0);
+        })
+        .on_iteration(3, |world, _state| {
+            assert_focused!(world, 0);
+            assert_eq!(
+                window_x(world, 0),
+                (TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH) / 2,
+                "auto_center = true must center the remaining neighbour on return"
+            );
+        })
+        .run(centered_commands);
+
+    // 2. auto_center = false, continuous_swipe = false: moving the rightmost
+    // column away must slide the remaining columns back to eliminate dead space
+    // past the right edge.
+    let edge_config = Config::try_from(
+        r#"
+[options]
+auto_center = false
+continuous_swipe = false
+
+[windows.all]
+title = ".*"
+width = 0.5
+"#,
+    )
+    .expect("config parses");
+    let edge_commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        }, // 1: focus window 2 (strip at -512, window 0 off-screen left)
+        Event::Command {
+            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
+        }, // 2: move window 2 to VW 1
+        Event::Command {
+            command: Command::Window(Operation::VirtualNumber(0)),
+        }, // 3: return to VW 0
+    ];
+    TestHarness::new()
+        .with_config(edge_config)
+        .with_windows(3)
+        .on_iteration(1, |world, _state| {
+            assert_focused!(world, 2);
+            let mut strips = world.query_filtered::<&Position, With<ActiveWorkspaceMarker>>();
+            let strip_x = strips.single(world).expect("active strip").0.x;
+            assert_eq!(strip_x, -(TEST_DISPLAY_WIDTH / 2));
+            assert!(window_x(world, 0) < 0);
+        })
+        .on_iteration(3, |world, _state| {
+            assert_focused!(world, 1);
+            assert_eq!(
+                window_x(world, 0),
+                0,
+                "remaining windows must fill the viewport with no right-edge gap"
+            );
+            assert_eq!(window_x(world, 1), TEST_DISPLAY_WIDTH / 2);
+        })
+        .run(edge_commands);
 }
